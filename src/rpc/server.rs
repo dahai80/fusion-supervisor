@@ -375,7 +375,23 @@ async fn dispatch(
                 Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
                 Err(e) => return make_error(-32000, &format!("tail fail: {e}"), req.id),
             };
-            make_result(json!({"lines": out, "plane": "native"}), req.id)
+            // issue #179: append the stdout log tail when present — dying words on fd 1
+            // are captured to <svc>.out.log and must be visible through this face too.
+            let out_path = std::path::Path::new(&log_dir).join(format!("{dir}.out.log"));
+            let mut lines = out;
+            // tail of a missing file exits non-zero with empty stdout — the trim guard skips it.
+            if let Ok(o) = std::process::Command::new("tail")
+                .args(["-n", "20"])
+                .arg(&out_path)
+                .output()
+            {
+                let stdout_tail = String::from_utf8_lossy(&o.stdout);
+                if !stdout_tail.trim().is_empty() {
+                    lines.push_str("\n--- stdout (<svc>.out.log) ---\n");
+                    lines.push_str(&stdout_tail);
+                }
+            }
+            make_result(json!({"lines": lines, "plane": "native"}), req.id)
         }
         Some(Method::Drain) => {
             // issue #9: drain a single service (params.service) or all (no service).

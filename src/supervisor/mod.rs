@@ -2094,6 +2094,25 @@ fn open_svc_stderr(svc: &str, log_path: &std::path::Path) -> std::process::Stdio
     }
 }
 
+// issue #179: child stdout redirect target: <svc>.out.log (separate file from stderr).
+// Append-open (no truncate) — the file is rotated by the same rename-to-.1 rule before
+// each start, and daemonized grandchildren may still hold the previous fd. If unopenable,
+// degrade to discard (same as stderr path).
+fn open_svc_stdout(svc: &str, out_log_path: &std::path::Path) -> std::process::Stdio {
+    rotate_svc_log(out_log_path);
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(out_log_path)
+    {
+        Ok(f) => f.into(),
+        Err(e) => {
+            tracing::warn!(svc, err = %e, log = %out_log_path.display(), "open svc stdout log fail, stdout discarded");
+            std::process::Stdio::null()
+        }
+    }
+}
+
 // Read back the last N lines of the service log file (failure root-cause tail; returns an empty string if the file is missing or unreadable).
 fn read_log_tail(log_path: &std::path::Path) -> String {
     let bytes = std::fs::read(log_path).unwrap_or_default();
@@ -2165,9 +2184,10 @@ fn exec_start_spec(
             // issue #51: stderr to the log file, failure tail read back from the file (no pipe / no join,
             // backgrounded grandchildren holding the fd no longer block exec — see the open_svc_stderr comment).
             let log_path = crate::start_map::log_path(svc);
+            let out_path = crate::start_map::out_log_path(svc);
             std::fs::create_dir_all(log_path.parent().unwrap()).ok();
             let mut child = command
-                .stdout(std::process::Stdio::null())
+                .stdout(open_svc_stdout(svc, &out_path))
                 .stderr(open_svc_stderr(svc, &log_path))
                 .spawn()
                 .map_err(|e| anyhow::anyhow!("spawn daemon cmd: {e}"))?;
@@ -2216,8 +2236,9 @@ fn exec_bash_script(
     set_service_process_group(&mut command);
     // issue #51: stderr to the log file, failure tail read back from the file (no pipe / no join —
     // a backgrounded grandchild holding the pipe write end once hung exec permanently, see the open_svc_stderr comment).
+    // issue #179: stdout likewise captured to <svc>.out.log instead of discarded.
     let mut child = command
-        .stdout(std::process::Stdio::null())
+        .stdout(open_svc_stdout(svc, &crate::start_map::out_log_path(svc)))
         .stderr(open_svc_stderr(svc, &svc_log))
         .spawn()
         .map_err(|e| anyhow::anyhow!("spawn start script: {e}"))?;
@@ -2367,6 +2388,53 @@ mod tests {
         std::fs::write(&log, "").unwrap();
         rotate_svc_log(&log);
         assert!(log.exists(), "empty file is not rotated");
+    }
+
+    // issue #179: exec captures stdout to <svc>.out.log (previously discarded via Stdio::null),
+    // stderr keeps its own <svc>.log — a service that dies with words on fd 1 leaves a record.
+    #[test]
+    fn test_issue179_stdout_captured_to_out_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let sh = dir.path().join("out.sh");
+        std::fs::write(
+            &sh,
+            "#!/bin/bash\necho 'route decision ok'\necho 'panic: fatal on stderr' >&2\nexit 0\n",
+        )
+        .unwrap();
+        exec_bash_script("ut-out-capture", &sh, "start", &[]).unwrap();
+        let stdout_txt =
+            std::fs::read_to_string(crate::start_map::out_log_path("ut-out-capture")).unwrap();
+        assert!(
+            stdout_txt.contains("route decision ok"),
+            "stdout must land in out log, got: {stdout_txt}"
+        );
+        assert!(
+            !stdout_txt.contains("panic"),
+            "stderr must not leak into out log"
+        );
+        let stderr_txt =
+            std::fs::read_to_string(crate::start_map::log_path("ut-out-capture")).unwrap();
+        assert!(
+            stderr_txt.contains("panic: fatal on stderr"),
+            "stderr must stay in the stderr log, got: {stderr_txt}"
+        );
+        let _ = std::fs::remove_file(crate::start_map::out_log_path("ut-out-capture"));
+        let _ = std::fs::remove_file(crate::start_map::log_path("ut-out-capture"));
+    }
+
+    // issue #179: the stdout log rotates to .out.log.1 on restart, same rule as the stderr log.
+    #[test]
+    fn test_issue179_out_log_rotates_like_stderr_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("ut-rot.out.log");
+        std::fs::write(&out, "old run stdout breadcrumb\n").unwrap();
+        rotate_svc_log(&out);
+        assert!(!out.exists(), "rotated stdout log yields to the new run");
+        let rotated = tmp.path().join("ut-rot.out.log.1");
+        assert_eq!(
+            std::fs::read_to_string(&rotated).unwrap(),
+            "old run stdout breadcrumb\n"
+        );
     }
 
     // issue #51 regression: a grandchild backgrounded by start.sh inherits stderr without closing it — exec must not wait for it.
