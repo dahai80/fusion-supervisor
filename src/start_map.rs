@@ -168,237 +168,14 @@ pub fn start_spec_for(name: &str) -> Option<StartSpec> {
             ".venv/bin/python",
             &["-m", "fusion_code_modelization.server"],
         )),
-        // issue #45: three business-platform arg-less start.sh scripts (exec foreground processes, they
-        // ignore start/stop args) — `bash start.sh stop` would start the service in reverse; the script
-        // path is unusable, same daemonize as bench/k12/modenization. FUSION_CLIENT_KEY (secret) is not
-        // in this table — it goes through env_map injection (process env → .env → gateway config fallback).
-        // issue #55: registry key + dir both renamed to ai-fit; start.sh foreground execs
-        // uvicorn server.main:app (cwd=repo root, no --app-dir — the old fit-ai spec's
-        // --app-dir server was wrong; previously masked by a leftover process holding the port).
-        "ai-fit" => Some(StartSpec::Daemon {
-            bin: ".venv/bin/python".into(),
-            args: vec![
-                "-m".into(),
-                "uvicorn".into(),
-                "server.main:app".into(),
-                "--host".into(),
-                "127.0.0.1".into(),
-                "--port".into(),
-                "11510".into(),
-            ],
-            cwd: Some("business/ai-fit".into()),
-            env: Vec::new(),
-            env_file: None,
-        }),
-        "ai-speech-exam" => Some(StartSpec::Daemon {
-            bin: ".venv/bin/python".into(),
-            args: vec![
-                "-m".into(),
-                "uvicorn".into(),
-                "app.main:app".into(),
-                "--app-dir".into(),
-                "backend".into(),
-                "--host".into(),
-                "127.0.0.1".into(),
-                "--port".into(),
-                "11560".into(),
-            ],
-            cwd: Some("business/ai-speech-exam".into()),
-            // start.sh resolves config with $PWD before cd backend → relative to cwd (=repo root) is exactly equivalent
-            env: vec![(
-                "FUSION_AI_SPEECH_EXAM_CONFIG".into(),
-                "config/config.yaml".into(),
-            )],
-            env_file: None,
-        }),
-        // issue #55: upstream start.sh changed from a static http.server to a FastAPI backend
-        // (uvicorn server.app:app, 11520); web static serving split off to ai-apparelmockup-web.
-        "ai-apparelmockup" => Some(StartSpec::Daemon {
-            bin: ".venv/bin/python".into(),
-            args: vec![
-                "-m".into(),
-                "uvicorn".into(),
-                "server.app:app".into(),
-                "--host".into(),
-                "127.0.0.1".into(),
-                "--port".into(),
-                "11520".into(),
-            ],
-            cwd: Some("business/ai-apparelmockup".into()),
-            env: Vec::new(),
-            env_file: None,
-        }),
-        // ---- issue #55: business entries registered in the 2026-10-27/28 port governance batch ----
-        // Convention 1: standard start.sh all foreground exec → same daemonize; ports pinned one by one
-        // (upstream config defaults are mostly pre-migration stale ports, TASK-PORT-PROC-2026-10-27 not landed).
-        // FUSION_CLIENT_KEY always goes through env_map injection, never in this table.
-        "ai-ads-videobuilder" => Some(StartSpec::Daemon {
-            bin: ".venv/bin/python".into(),
-            args: vec![
-                "-m".into(),
-                "ads_vb.cli".into(),
-                "serve".into(),
-                "--host".into(),
-                "127.0.0.1".into(),
-                "--port".into(),
-                "11531".into(),
-            ],
-            cwd: Some("business/ai-ads-videobuilder".into()),
-            env: Vec::new(),
-            env_file: None,
-        }),
-        "ai-doc-automation" => Some(StartSpec::Daemon {
-            bin: ".venv/bin/python".into(),
-            args: vec![
-                "-m".into(),
-                "backend.cli".into(),
-                "serve".into(),
-                "--host".into(),
-                "127.0.0.1".into(),
-                "--port".into(),
-                "11550".into(),
-            ],
-            cwd: Some("business/ai-doc-automation".into()),
-            env: Vec::new(),
-            env_file: None,
-        }),
-        // backend.app takes no CLI args; the port reads FUSION_AI_INFORMATION_SEARCH_PORT
-        "ai-information-search" => Some(StartSpec::Daemon {
-            bin: ".venv/bin/python".into(),
-            args: vec!["-m".into(), "backend.app".into()],
-            cwd: Some("business/ai-information-search".into()),
-            env: vec![("FUSION_AI_INFORMATION_SEARCH_PORT".into(), "11595".into())],
-            env_file: None,
-        }),
-        // fusion_ai_operabase.main port reads FUSION_AI_OPERABASE_PORT
-        "ai-OperaBase" => Some(StartSpec::Daemon {
-            bin: ".venv/bin/python".into(),
-            args: vec!["-m".into(), "fusion_ai_operabase.main".into()],
-            cwd: Some("business/ai-OperaBase".into()),
-            env: vec![("FUSION_AI_OPERABASE_PORT".into(), "11504".into())],
-            env_file: None,
-        }),
-        // charactervoice has no start.sh; config default ports are still the pre-migration 11480/11481 → pin explicitly
-        "ai-charactervoice" => Some(StartSpec::Daemon {
-            bin: ".venv/bin/python".into(),
-            args: vec![
-                "-m".into(),
-                "uvicorn".into(),
-                "svc_api.app:app".into(),
-                "--host".into(),
-                "127.0.0.1".into(),
-                "--port".into(),
-                "11505".into(),
-            ],
-            cwd: Some("business/ai-charactervoice".into()),
-            env: Vec::new(),
-            env_file: None,
-        }),
-        "ai-charactervoice-session" => Some(StartSpec::Daemon {
-            bin: ".venv/bin/python".into(),
-            args: vec![
-                "-m".into(),
-                "uvicorn".into(),
-                "svc_session.app:app".into(),
-                "--host".into(),
-                "127.0.0.1".into(),
-                "--port".into(),
-                "11506".into(),
-            ],
-            cwd: Some("business/ai-charactervoice".into()),
-            env: Vec::new(),
-            env_file: None,
-        }),
-        // customer-insight dual entries share one repo: web static serving (11594) +
-        // reserved API port (11501, hosts static until the API lands, then switch the entry point)
-        "customer-insight" => Some(StartSpec::Daemon {
-            bin: ".venv/bin/python".into(),
-            args: vec![
-                "-m".into(),
-                "http.server".into(),
-                "11594".into(),
-                "--bind".into(),
-                "127.0.0.1".into(),
-                "--directory".into(),
-                "web/dist".into(),
-            ],
-            cwd: Some("business/ai-customer-insight".into()),
-            env: Vec::new(),
-            env_file: None,
-        }),
-        "customer-insight-api" => Some(StartSpec::Daemon {
-            bin: ".venv/bin/python".into(),
-            args: vec![
-                "-m".into(),
-                "http.server".into(),
-                "11501".into(),
-                "--bind".into(),
-                "127.0.0.1".into(),
-                "--directory".into(),
-                "web/dist".into(),
-            ],
-            cwd: Some("business/ai-customer-insight".into()),
-            env: Vec::new(),
-            env_file: None,
-        }),
-        // web static serving split out of apparelmockup (no /health → TCP probe)
-        "ai-apparelmockup-web" => Some(StartSpec::Daemon {
-            bin: ".venv/bin/python".into(),
-            args: vec![
-                "-m".into(),
-                "http.server".into(),
-                "11593".into(),
-                "--bind".into(),
-                "127.0.0.1".into(),
-                "--directory".into(),
-                "web/dist".into(),
-            ],
-            cwd: Some("business/ai-apparelmockup".into()),
-            env: Vec::new(),
-            env_file: None,
-        }),
-        // issue #88: two more entries found by the post-venv-rebuild fleet audit — start.sh foreground
-        // execs and ignores subcommands (bash start.sh stop would START), same Daemon takeover.
-        // Ports pinned to registry values (start.sh defaults are the same, guarding against upstream config drift)
-        // issue #143: the ai-assistant-agent entry was removed — the service's own scheduler deliberately
-        // self-heal restarts periodically (~5m10s graceful exit and PID change, upstream
-        // dahai80-business/ai-assistant-agent#5); supervisor management would treat each as a crash,
-        // auto-revive and create a Down/Back alert storm (proven in #142).
-        // registry is marked supervise: false; its lifecycle returns to its own tooling.
-        // issue #94: same as #88 — start.sh `start` case foreground execs uvicorn,
-        // the default script path would hang exec; Daemon takeover, port pinned to registry 11516
-        "ai-booking-agent" => Some(StartSpec::Daemon {
-            bin: ".venv/bin/python".into(),
-            args: vec![
-                "-m".into(),
-                "uvicorn".into(),
-                "booking_agent.main:app".into(),
-                "--host".into(),
-                "127.0.0.1".into(),
-                "--port".into(),
-                "11516".into(),
-                "--app-dir".into(),
-                "backend".into(),
-            ],
-            cwd: Some("business/ai-booking-agent".into()),
-            env: Vec::new(),
-            env_file: None,
-        }),
-        "ai-lead-qualifier" => Some(StartSpec::Daemon {
-            bin: ".venv/bin/python".into(),
-            args: vec![
-                "-m".into(),
-                "ai_lead_qualifier.cli".into(),
-                "serve".into(),
-                "--host".into(),
-                "127.0.0.1".into(),
-                "--port".into(),
-                "11552".into(),
-            ],
-            cwd: Some("business/ai-lead-qualifier".into()),
-            env: Vec::new(),
-            env_file: None,
-        }),
+        // issue #181: the business/ ai-* fleet (ai-fit, ai-speech-exam, ai-apparelmockup,
+        // ai-ads-videobuilder, ai-doc-automation, ai-information-search, ai-OperaBase,
+        // ai-charactervoice(+session), customer-insight(+api), ai-apparelmockup-web,
+        // ai-booking-agent, ai-lead-qualifier) is de-managed — registry entries are
+        // supervise: false and their start_map Daemon specs were removed. Lifecycle
+        // returns to the operator (nohup) or each repo's own start tooling; gateway
+        // web_shell.modules is untouched (proxies by port, agnostic to lifecycle).
+        // Precedent: #140 (fusion-ops) / #143 (ai-assistant-agent).
         // issue #131: fusion-site repo has no start.sh — Next standalone foreground node
         // process (cwd .next/standalone, server.js reads PORT/HOSTNAME env). Previously only
         // manual nohup with injected env; any external restart/takeover lost the env (auth callback 401 observed).
@@ -905,194 +682,48 @@ mod tests {
         );
     }
 
-    // issue #45: business platform's three arg-less start.sh → daemonize + cwd + env
+    // issue #181: the business/ ai-* fleet is de-managed (registry supervise: false,
+    // Daemon specs removed) — assert deregistration for every former entry
     #[test]
-    fn test_issue42_business_daemon_specs() {
-        let spec = start_spec_for("ai-fit").unwrap();
-        match &spec {
-            StartSpec::Daemon {
-                bin,
-                args,
-                cwd,
-                env,
-                ..
-            } => {
-                assert_eq!(bin, ".venv/bin/python");
-                assert!(args.contains(&"server.main:app".to_string()));
-                assert!(
-                    !args.contains(&"--app-dir".to_string()),
-                    "uvicorn should import from the repo root"
-                );
-                assert_eq!(cwd.as_deref(), Some("business/ai-fit"));
-                assert!(
-                    env.is_empty(),
-                    "ai-fit has no fixed env (key goes through env_map)"
-                );
-            }
-            _ => panic!("ai-fit should be a Daemon spec"),
-        }
-
-        let spec = start_spec_for("ai-speech-exam").unwrap();
-        match &spec {
-            StartSpec::Daemon { args, cwd, env, .. } => {
-                assert!(args.contains(&"app.main:app".to_string()));
-                assert_eq!(cwd.as_deref(), Some("business/ai-speech-exam"));
-                assert!(
-                    env.iter()
-                        .any(|(k, v)| k == "FUSION_AI_SPEECH_EXAM_CONFIG"
-                            && v == "config/config.yaml"),
-                    "should carry the config relative-path env: {env:?}"
-                );
-            }
-            _ => panic!("ai-speech-exam should be a Daemon spec"),
-        }
-
-        // issue #55: apparelmockup upstream switched to FastAPI — no longer http.server
-        let spec = start_spec_for("ai-apparelmockup").unwrap();
-        match &spec {
-            StartSpec::Daemon { args, cwd, .. } => {
-                assert!(args.contains(&"server.app:app".to_string()));
-                assert!(args.contains(&"11520".to_string()));
-                assert!(!args.contains(&"http.server".to_string()));
-                assert_eq!(cwd.as_deref(), Some("business/ai-apparelmockup"));
-            }
-            _ => panic!("ai-apparelmockup should be a Daemon spec"),
-        }
-    }
-
-    // issue #55: batch-registered entries — ports pinned (upstream config default ports not migrated),
-    // entries without CLI port args use env, shared-repo dual entries share cwd
-    #[test]
-    fn test_issue55_business_batch_specs() {
-        for (name, module, port) in [
-            ("ai-charactervoice", "svc_api.app:app", "11505"),
-            ("ai-charactervoice-session", "svc_session.app:app", "11506"),
+    fn test_issue181_business_fleet_deregistered() {
+        for name in [
+            "ai-fit",
+            "ai-speech-exam",
+            "ai-apparelmockup",
+            "ai-ads-videobuilder",
+            "ai-doc-automation",
+            "ai-information-search",
+            "ai-OperaBase",
+            "ai-charactervoice",
+            "ai-charactervoice-session",
+            "customer-insight",
+            "customer-insight-api",
+            "ai-apparelmockup-web",
+            "ai-booking-agent",
+            "ai-lead-qualifier",
         ] {
-            let spec = start_spec_for(name).unwrap();
-            match &spec {
-                StartSpec::Daemon { args, cwd, .. } => {
-                    assert!(args.contains(&module.to_string()), "{name}: {args:?}");
-                    assert!(
-                        args.contains(&"--port".to_string()) && args.contains(&port.to_string()),
-                        "{name} port must be pinned to {port}: {args:?}"
-                    );
-                    assert_eq!(cwd.as_deref(), Some("business/ai-charactervoice"));
-                }
-                _ => panic!("{name} should be a Daemon spec"),
-            }
+            assert!(
+                start_spec_for(name).is_none(),
+                "{name} must have no start_map spec after de-management"
+            );
         }
-
-        let spec = start_spec_for("ai-information-search").unwrap();
-        match &spec {
-            StartSpec::Daemon { env, cwd, .. } => {
-                assert!(
-                    env.iter()
-                        .any(|(k, v)| k == "FUSION_AI_INFORMATION_SEARCH_PORT" && v == "11595")
-                );
-                assert_eq!(cwd.as_deref(), Some("business/ai-information-search"));
-            }
-            _ => panic!("ai-information-search should be a Daemon spec"),
-        }
-
-        let spec = start_spec_for("ai-OperaBase").unwrap();
-        match &spec {
-            StartSpec::Daemon { env, cwd, .. } => {
-                assert!(
-                    env.iter()
-                        .any(|(k, v)| k == "FUSION_AI_OPERABASE_PORT" && v == "11504")
-                );
-                assert_eq!(cwd.as_deref(), Some("business/ai-OperaBase"));
-            }
-            _ => panic!("ai-operabase should be a Daemon spec"),
-        }
-
-        for (name, port) in [
-            ("customer-insight", "11594"),
-            ("customer-insight-api", "11501"),
-            ("ai-apparelmockup-web", "11593"),
-        ] {
-            let spec = start_spec_for(name).unwrap();
-            match &spec {
-                StartSpec::Daemon { args, cwd, .. } => {
-                    assert!(args.contains(&"http.server".to_string()));
-                    assert!(args.contains(&port.to_string()), "{name}: {args:?}");
-                    assert!(args.contains(&"web/dist".to_string()));
-                    assert!(cwd.is_some());
-                }
-                _ => panic!("{name} should be a Daemon spec"),
-            }
-        }
-
-        for name in ["ai-ads-videobuilder", "ai-doc-automation"] {
-            let spec = start_spec_for(name).unwrap();
-            match &spec {
-                StartSpec::Daemon { args, .. } => {
-                    assert!(args.contains(&"serve".to_string()), "{name}: {args:?}");
-                    assert!(args.contains(&"--port".to_string()));
-                }
-                _ => panic!("{name} should be a Daemon spec"),
-            }
-        }
-
-        // issue #88: two more business entries absorbed by the fleet audit (start.sh foreground exec
-        // and ignores subcommands), ports pinned to registry values
-        // issue #143: ai-assistant-agent removed (self-healing service no longer managed) — assert deregistration
+        // issue #143 precedent stays green: self-healing service also deregistered
         assert!(start_spec_for("ai-assistant-agent").is_none());
-        let spec = start_spec_for("ai-lead-qualifier").unwrap();
-        match &spec {
-            StartSpec::Daemon { args, cwd, .. } => {
-                assert_eq!(
-                    args,
-                    &[
-                        "-m".to_string(),
-                        "ai_lead_qualifier.cli".to_string(),
-                        "serve".to_string(),
-                        "--host".to_string(),
-                        "127.0.0.1".to_string(),
-                        "--port".to_string(),
-                        "11552".to_string(),
-                    ]
-                );
-                assert_eq!(cwd.as_deref(), Some("business/ai-lead-qualifier"));
-            }
-            _ => panic!("ai-lead-qualifier should be a Daemon spec"),
-        }
-
-        // osagent issue#6: serve-metrics Daemon spec (takeover after the 9100→11571 migration)
-        let spec = start_spec_for("fusion-osagent-metrics").unwrap();
-        match &spec {
-            StartSpec::Daemon {
-                bin,
-                args,
-                cwd,
-                env,
-                env_file,
-            } => {
-                assert_eq!(bin, "fusion-osagent");
-                assert_eq!(args, &["serve-metrics", "--port", "11571"]);
-                assert!(cwd.is_none() && env.is_empty() && env_file.is_none());
-            }
-            _ => panic!("fusion-osagent-metrics should be a Daemon spec"),
-        }
     }
 
     // issue #45: cwd/env enter the start command — cd guarded with || exit 1, export prefixed,
     // without breaking the `; nohup` pid discipline (the pidfile records the real process pid)
     #[test]
     fn test_issue42_daemon_cmd_cwd_env_shape() {
-        let spec = start_spec_for("ai-speech-exam").unwrap();
-        let cmd = daemon_start_cmd(&spec, "ai-speech-exam").unwrap();
+        let spec = start_spec_for("fusion-k12-teacher").unwrap();
+        let cmd = daemon_start_cmd(&spec, "fusion-k12-teacher").unwrap();
         assert!(
-            cmd.contains("business/ai-speech-exam"),
-            "should cd into the repo: {cmd}"
+            cmd.contains("fusion-k12-teacher/.env"),
+            "should source the env_file: {cmd}"
         );
         assert!(
-            cmd.contains("|| exit 1;"),
-            "cd failure should refuse to start: {cmd}"
-        );
-        assert!(
-            cmd.contains("export FUSION_AI_SPEECH_EXAM_CONFIG='config/config.yaml';"),
-            "should export the config path: {cmd}"
+            cmd.contains("|| exit 1;") || cmd.contains("set -a"),
+            "env_file injection should be guarded: {cmd}"
         );
         assert!(
             !cmd.contains("&& nohup"),

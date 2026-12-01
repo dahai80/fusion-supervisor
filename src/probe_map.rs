@@ -89,42 +89,14 @@ fn build_table() -> HashMap<&'static str, ProbeSpec> {
     // issue #89: fusion-design (fd-server) health endpoint /api/health (router.rs, 200 = alive;
     // deep=1 is the deep probe, not used for health checks)
     m.insert("fusion-design", ProbeSpec::http(11493, "/api/health"));
-    // issue #45: business platform probes — ai-fit public health endpoint (same auth exempt as server/main.py),
-    // speech-exam /health unauthenticated; ai-family mounts verify_service_key on all routers (401 forever)
-    // and apparelmockup (static http.server, no /health, 404 forever = BadPath, no restart) fall back to TCP
-    m.insert("ai-fit", ProbeSpec::http(11510, "/api/v1/system/health"));
-    m.insert("ai-speech-exam", ProbeSpec::http(11560, "/health"));
-    // 2026-11-11 ai-family moved from 11483 to 11583 (registry synced, dahai80-business/
-    // ai-family#1) — pinning the old port means the probe is ConnectionRefused forever
-    // (restart-eligible), a healthy service would be killed by a restart storm
-    m.insert("ai-family", ProbeSpec::tcp(11583));
-    // issue #55: apparelmockup upstream switched to FastAPI but no public health endpoint seen → conservative TCP
-    m.insert("ai-apparelmockup", ProbeSpec::tcp(11520));
-    // issue #84: ai-trysuite public health endpoint /healthz (unauthenticated), better than the TCP fallback
-    m.insert("ai-trysuite", ProbeSpec::http(11515, "/healthz"));
-    // issue #55: batch-registered entries — ones with an auth-exempt /health use HTTP,
-    // the rest (ads_vb / operabase have no public health endpoint, static http.server 404 forever) fall back to TCP
-    m.insert("ai-doc-automation", ProbeSpec::http(11550, "/health"));
-    // issue #88: two more business entries adopted in the fleet audit — lead-qualifier
-    // /api/v1/system/health (app.py)
-    // issue #143: ai-assistant-agent entry removed (self-healing service, no longer supervised)
-    // issue #94: booking_agent/main.py:233 GET /health
-    m.insert("ai-booking-agent", ProbeSpec::http(11516, "/health"));
-    m.insert(
-        "ai-lead-qualifier",
-        ProbeSpec::http(11552, "/api/v1/system/health"),
-    );
-    m.insert("ai-information-search", ProbeSpec::http(11595, "/health"));
-    m.insert("ai-charactervoice", ProbeSpec::http(11505, "/health"));
-    m.insert(
-        "ai-charactervoice-session",
-        ProbeSpec::http(11506, "/health"),
-    );
-    m.insert("ai-ads-videobuilder", ProbeSpec::tcp(11531));
-    m.insert("ai-OperaBase", ProbeSpec::tcp(11504));
-    m.insert("customer-insight", ProbeSpec::tcp(11594));
-    m.insert("customer-insight-api", ProbeSpec::tcp(11501));
-    m.insert("ai-apparelmockup-web", ProbeSpec::tcp(11593));
+    // issue #181: the business/ ai-* fleet (ai-fit, ai-speech-exam, ai-family,
+    // ai-apparelmockup, ai-trysuite, ai-doc-automation, ai-booking-agent,
+    // ai-lead-qualifier, ai-information-search, ai-charactervoice(+session),
+    // ai-ads-videobuilder, ai-OperaBase, customer-insight(+api),
+    // ai-apparelmockup-web) is de-managed — registry entries are supervise: false
+    // and their probe entries were removed. Lifecycle returns to the operator
+    // (nohup) or each repo's own start tooling. Precedent: #140 / #143
+    // (ai-assistant-agent entry already removed there).
     // issue #155/#163: fusion-site probe pinned to the site's native health endpoint. #155 had pinned the module face
     // /shell/fusion-site/api/experience/health, but since 2026-11-25 that path is taken over by the upstream
     // shell session middleware (401 session_required, a healthy site gets classified Unhealthy).
@@ -187,12 +159,9 @@ pub fn probe_spec_for(name: &str, port: u16) -> ProbeSpec {
 // issue #29: start_map override services (trainer-bridge script has no restart subcommand;
 // daemonized processes have no restart semantics) all stop+start.
 pub fn restart_cmd_for(name: &str) -> &'static str {
-    // issue #45: ai-family start.sh only has start/stop/status/log/doctor,
-    // no restart subcommand (bash start.sh restart → usage exit 1) → stop+start
-    // issue #83: ai-trysuite server/start.sh has the same usage (no restart)
+    // issue #181: ai-family / ai-trysuite conditions removed with the de-managed
+    // business/ ai-* fleet (no runner, restart never called for them)
     if name == "fusion-store"
-        || name == "ai-family"
-        || name == "ai-trysuite"
         // issue #89: fusion-design start.sh only has start|stop|status|log, no restart
         || name == "fusion-design"
         || crate::start_map::start_spec_for(name).is_some()
@@ -240,15 +209,20 @@ mod tests {
 
     #[test]
     fn test_issue88_business_audit_probes() {
-        // issue #88: health endpoints of the two business entries adopted in the fleet audit
         // issue #143: ai-assistant-agent removed (self-healing service, no longer supervised) — falls to the TCP fallback
-        assert!(matches!(
-            probe_spec_for("ai-assistant-agent", 11511).kind,
-            ProbeKind::Tcp
-        ));
-        let l = probe_spec_for("ai-lead-qualifier", 11552);
-        assert!(matches!(l.kind, ProbeKind::Http));
-        assert_eq!(l.path.as_deref(), Some("/api/v1/system/health"));
+        // issue #181: the whole business/ ai-* fleet is de-managed — probe entries removed,
+        // every former entry degrades to the TCP fallback (no runner exists anyway)
+        for name in [
+            "ai-assistant-agent",
+            "ai-lead-qualifier",
+            "ai-family",
+            "ai-trysuite",
+        ] {
+            assert!(
+                matches!(probe_spec_for(name, 0).kind, ProbeKind::Tcp),
+                "{name} must have no dedicated probe entry after de-management"
+            );
+        }
     }
 
     // issue #89: fusion-design (fd-server) HTTP /api/health probe + start.sh has no
@@ -297,12 +271,6 @@ mod tests {
             restart_cmd_for("fusion-plugins-ecosystem-console"),
             "stop+start"
         );
-        // issue #83: ai-trysuite server/start.sh only has start|stop|status|log|doctor
-        assert_eq!(restart_cmd_for("ai-trysuite"), "stop+start");
-        // issue #84: ai-trysuite public health endpoint /healthz
-        let s = probe_spec_for("ai-trysuite", 11515);
-        assert!(matches!(s.kind, ProbeKind::Http));
-        assert_eq!(s.path.as_deref(), Some("/healthz"));
     }
 
     // issue #31: MCP server has no /health, TCP probe
@@ -431,34 +399,31 @@ mod tests {
     // issue #45: business platform probes — fit-ai/speech-exam HTTP, family/apparelmockup TCP
     #[test]
     fn test_issue42_business_probe_specs() {
-        let s = probe_spec_for("ai-fit", 11510);
-        assert!(matches!(s.kind, ProbeKind::Http));
-        assert_eq!(s.path.as_deref(), Some("/api/v1/system/health"));
-
-        let s = probe_spec_for("ai-speech-exam", 11560);
-        assert!(matches!(s.kind, ProbeKind::Http));
-        assert_eq!(s.path.as_deref(), Some("/health"));
-
-        for (name, port) in [("ai-family", 11583), ("ai-apparelmockup", 11520)] {
-            let s = probe_spec_for(name, port);
+        // issue #181: the business/ ai-* fleet is de-managed — all former probe
+        // entries removed, every name degrades to the TCP fallback
+        for name in [
+            "ai-fit",
+            "ai-speech-exam",
+            "ai-family",
+            "ai-apparelmockup",
+            "ai-charactervoice",
+            "customer-insight",
+        ] {
             assert!(
-                matches!(s.kind, ProbeKind::Tcp),
-                "{name} should probe via TCP"
+                matches!(probe_spec_for(name, 0).kind, ProbeKind::Tcp),
+                "{name} must have no dedicated probe entry after de-management"
             );
         }
     }
 
-    // issue #45: ai-family has no restart subcommand → stop+start; start_map-overridden
-    // business services (fit-ai etc.) also stop+start
+    // issue #181: de-managed business services have no runner — restart_cmd_for is
+    // never called for them; the ai-family/ai-trysuite stop+start special cases are gone
     #[test]
-    fn test_issue42_restart_cmd_business() {
-        assert_eq!(restart_cmd_for("ai-family"), "stop+start");
-        assert_eq!(restart_cmd_for("ai-fit"), "stop+start");
-        assert_eq!(restart_cmd_for("ai-speech-exam"), "stop+start");
-        assert_eq!(restart_cmd_for("ai-apparelmockup"), "stop+start");
-        // issue #55: new batch entries are also start_map overrides → stop+start
-        assert_eq!(restart_cmd_for("ai-charactervoice"), "stop+start");
-        assert_eq!(restart_cmd_for("customer-insight"), "stop+start");
+    fn test_issue181_restart_cmd_business_deregistered() {
+        // still start_map overrides → stop+start (generic rule, not name special cases)
+        assert_eq!(restart_cmd_for("fusion-site"), "stop+start");
+        // plain script services keep the restart verb
+        assert_eq!(restart_cmd_for("fusion-mlx"), "restart");
     }
 
     #[test]
