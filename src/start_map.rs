@@ -457,6 +457,17 @@ pub fn log_path(svc: &str) -> PathBuf {
         .join(format!("{svc}.log"))
 }
 
+// issue #179: supervisor-managed service stdout log (~/.fusion-sv/logs/<svc>.out.log).
+// stderr keeps going to <svc>.log; stdout used to be discarded (Stdio::null), so a
+// runtime that writes its dying words to fd 1 left no trace. Separate file (not the
+// same fd) avoids two truncate-opens racing on one path.
+pub fn out_log_path(svc: &str) -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(home)
+        .join(".fusion-sv/logs")
+        .join(format!("{svc}.out.log"))
+}
+
 // Idle-sleep prevention companion: after the launchd→supervisor migration, the original plist's
 // caffeinate -i was lost in the move (2026-10-30). fusion-gupiao's 01:00 daily_suggest long scan
 // gets interrupted by system idle sleep. After a successful start/restart, attach a system assertion
