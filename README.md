@@ -76,9 +76,11 @@ cd ~/fusion && source .venv/bin/activate && set -a && source .env && set +a && F
 
 **Sidecar connection env un-gated from compose (issue #78).** `env_map::native_env_for` builds `DATABASE_URL`/`REDIS_URL`/`QDRANT_URL` for the services that need sidecar middleware (`fusion-identity`→Postgres, `fusion-rag`→Qdrant, `fusion-cowork`/`fusion-model-hub`→Postgres+Redis). This injection used to be gated on `compose.enabled` — with compose off (the default), a supervisor-started `fusion-cowork` silently fell back to SQLite and `fusion-rag` to `:memory:`, losing production data with a Healthy status the whole time. Injection now happens on every spawn path (`up_all`, `up_one`, crash-restart) regardless of the compose switch. Postgres resolution is plane-aware: on the compose plane `FUSION_PG_PASSWORD` stays fail-closed (missing → refuse to start — the sidecar PG uses password auth, a silent trust URL would hit the wrong database). On the native plane (brew PG per `fusion-db-conventions-1030` §1, trust auth, no password exists) a missing password is normal: if `127.0.0.1:5432` is TCP-reachable (300ms probe) the supervisor injects a passwordless `DATABASE_URL` (user segment omitted unless `FUSION_PG_USER` is set — libpq/asyncpg default to the OS user under trust auth); unreachable → skip the key with an INFO log and let the app fall back to SQLite (empty map allowed only for such skips). Qdrant mirrors this: before injecting `QDRANT_URL` the supervisor checks TCP reachability of `127.0.0.1:6333` (300ms); unreachable → skip the key and let fusion-rag use its `:memory:` fallback.
 
-## Business-plane takeover (issue #45)
+## Business-plane takeover (issue #45, de-managed by #181)
 
-Four business services are registered in `architecture/port-registry.yaml` WITHOUT the `fusion-` prefix, with repos under `business/<name>/` in the monorepo:
+**Issue #181 (2026-12-02): the business/ ai-* fleet is de-managed.** All supervised `ai-*` / `customer-insight` registry entries are flipped to `supervise: false` and their `start_map` Daemon specs + `probe_map` entries were removed. Lifecycle returns to the operator (`nohup`) or each repo's own start tooling. Gateway `web_shell.modules` is untouched — it proxies by port and does not care who starts the process. The tables below remain as the historical reference for how each service was launched under supervision.
+
+Historical: four business services were registered in `architecture/port-registry.yaml` WITHOUT the `fusion-` prefix, with repos under `business/<name>/` in the monorepo:
 
 | Service | Port | Start command (start_map Daemon spec) | Probe |
 |---|---|---|---|
