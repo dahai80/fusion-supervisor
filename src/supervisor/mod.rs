@@ -21,6 +21,21 @@ use tokio::sync::Semaphore;
 pub type ArcStartFn = Arc<dyn Fn(&str, &str, &[(String, String)]) -> Result<()> + Send + Sync>;
 pub type ArcProbeFn = Arc<dyn Fn(&ProbeSpec) -> ProbeResult + Send + Sync>;
 
+// issue #183: outcome of the ensure-postgres step (part A of the PG availability fix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgEnsure {
+    // 5432 reachable, nothing to do
+    Up,
+    // was down, rescue brought the port up
+    Rescued,
+    // rescue failed or unavailable, port still down
+    Failed,
+}
+
+// issue #183: ensure hook — probe 127.0.0.1:5432, rescue if down, return the outcome.
+// Runs on the blocking pool (spawn_blocking). None = disabled (tests, log-only).
+pub type ArcPgEnsureFn = Arc<dyn Fn() -> PgEnsure + Send + Sync>;
+
 // issue #122: hand-off-able exec job — produced by prepare (under the lock), the caller runs it
 // outside the core lock, then re-acquires the lock to finish. exec (start.sh / go build etc.) can take minutes — never wait holding the lock.
 pub struct StartJob {
@@ -119,6 +134,9 @@ pub struct SupervisorCore {
     // issue #185: episode latch for compose ps() failures (engine down) — alert once per
     // outage episode instead of one WARN per tick; cleared on the first successful ps().
     compose_ps_fail_latched: bool,
+    // issue #183: proactive postgres rescue hook (part A). None = disabled (tests, log-only);
+    // production new() wires real_pg_ensure (brew services start + port wait).
+    pg_rescue: Option<ArcPgEnsureFn>,
 }
 
 impl SupervisorCore {
@@ -178,11 +196,13 @@ impl SupervisorCore {
             })
             .collect();
         // issue #126: only the production constructor injects the startup grace window; test constructors keep 0 (behavior unchanged)
+        // issue #183: production runners get the real PG-down check (dependency-outage relief)
         let grace = cfg.startup_grace_secs;
         let runners: Vec<_> = runners
             .into_iter()
             .map(|mut r| {
                 r.startup_grace_secs = grace;
+                r.pg_down_fn = std::sync::Arc::new(|| !crate::env_map::pg_reachable());
                 r
             })
             .collect();
@@ -216,6 +236,8 @@ impl SupervisorCore {
             ingest_gate: crate::ingest::IngestGate::default(),
             compose_any_failed: false,
             compose_ps_fail_latched: false,
+            // issue #183: production wires the real rescue (brew services + port wait)
+            pg_rescue: Some(Arc::new(real_pg_ensure)),
         })
     }
 
@@ -300,6 +322,9 @@ impl SupervisorCore {
             ingest_gate: crate::ingest::IngestGate::default(),
             compose_any_failed: false,
             compose_ps_fail_latched: false,
+            // issue #183: tests keep the rescue disabled (no real brew/socket side effects);
+            // a test that needs it overrides the field directly
+            pg_rescue: None,
         }
     }
 
@@ -360,6 +385,52 @@ impl SupervisorCore {
         self.up_native_where(&|_| true).await
     }
 
+    // issue #183 part A: before PG-dependent services start, make sure local postgres is up.
+    // Hook not configured (tests) → log-only; the runner relief gate (part B) still owns retries.
+    // Outcome lands in history.db via the alerter sink so the outage window stays attributable.
+    async fn ensure_native_pg(&mut self) {
+        let Some(f) = self.pg_rescue.clone() else {
+            tracing::debug!(
+                "pg rescue hook not configured, skipping ensure (relief gate owns retries)"
+            );
+            return;
+        };
+        let outcome = tokio::task::spawn_blocking(move || f())
+            .await
+            .unwrap_or(PgEnsure::Failed);
+        match outcome {
+            PgEnsure::Up => {}
+            PgEnsure::Rescued => {
+                tracing::info!("postgres rescued before PG-dependent service start");
+                let _ = self
+                    .alerter
+                    .alert(crate::alert::Alert {
+                        service: "postgres".to_string(),
+                        kind: crate::alert::AlertKind::ServiceBack,
+                        detail: "postgres rescued before PG-dependent service start (issue #183)"
+                            .to_string(),
+                        ts: now_unix(),
+                    })
+                    .await;
+            }
+            PgEnsure::Failed => {
+                tracing::warn!(
+                    "postgres ensure failed, continuing (PG-dependent service will flat-retry via relief gate)"
+                );
+                let _ = self
+                    .alerter
+                    .alert(crate::alert::Alert {
+                        service: "postgres".to_string(),
+                        kind: crate::alert::AlertKind::ServiceDown,
+                        detail: "postgres unreachable at up-time, rescue failed (issue #183)"
+                            .to_string(),
+                        ts: now_unix(),
+                    })
+                    .await;
+            }
+        }
+    }
+
     // PRD app-tiering: native up with a boot-set filter — services with keep=true participate, the rest are skipped.
     // up_all uses an always-true predicate; up_boot_set / boot_group use membership predicates. Reuses existing layer order + concurrency + probe-skip logic.
     async fn up_native_where(
@@ -379,6 +450,13 @@ impl SupervisorCore {
             std::collections::BTreeMap::new();
         for d in sorted {
             by_layer.entry(d.layer).or_default().push(d);
+        }
+        // issue #183 part A: proactive postgres rescue before PG-dependent services start
+        if by_layer
+            .values()
+            .any(|batch| batch.iter().any(|d| crate::dep_map::native_pg_dep(&d.name)))
+        {
+            self.ensure_native_pg().await;
         }
         for (_layer, batch) in by_layer {
             let mut handles = Vec::new();
@@ -593,6 +671,10 @@ impl SupervisorCore {
                 r.mark_stopped();
             }
             anyhow::bail!("dep gate not ready, skipping start: {}", d.name);
+        }
+        // issue #183 part A: single-service up gets the same proactive postgres rescue
+        if crate::dep_map::native_pg_dep(&d.name) {
+            self.ensure_native_pg().await;
         }
         // Probe first: skip already healthy (avoid double start)
         let spec = ProbeSpec::tcp(d.port);
@@ -2063,6 +2145,45 @@ fn port_holder_pid(port: u16) -> Option<String> {
     let s = String::from_utf8_lossy(&out.stdout);
     let first = s.lines().map(str::trim).find(|l| !l.is_empty())?;
     (!first.is_empty()).then(|| first.to_string())
+}
+
+// issue #183 part A: production ensure hook — probe 127.0.0.1:5432; when unreachable,
+// attempt `brew services start postgresql@15` (idempotent) and wait up to 30s for the
+// port. Without brew (Linux/VPS systemd hosts) the rescue is a silent skip — the runner
+// relief gate still retries on the flat 300s cadence. Runs on the blocking pool (caller).
+fn real_pg_ensure() -> PgEnsure {
+    if crate::env_map::pg_reachable() {
+        return PgEnsure::Up;
+    }
+    const PG_BREW_FORMULA: &str = "postgresql@15";
+    tracing::warn!(
+        formula = PG_BREW_FORMULA,
+        "postgres (127.0.0.1:5432) unreachable, attempting brew services rescue"
+    );
+    match std::process::Command::new("brew")
+        .args(["services", "start", PG_BREW_FORMULA])
+        .output()
+    {
+        Ok(out) => {
+            tracing::info!(status = %out.status, "brew services start issued (idempotent)");
+        }
+        Err(e) => {
+            tracing::warn!(err = %e, "brew not available, postgres rescue skipped (relief gate will retry)");
+            return PgEnsure::Failed;
+        }
+    }
+    for waited in 1..=30 {
+        if crate::env_map::pg_reachable() {
+            tracing::info!(
+                waited_s = waited,
+                "postgres port 5432 reachable after rescue"
+            );
+            return PgEnsure::Rescued;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    tracing::warn!("postgres still unreachable after 30s rescue wait");
+    PgEnsure::Failed
 }
 
 fn real_start_pair(svc: &str, cmd: &str, env_overrides: &[(String, String)]) -> Result<()> {
@@ -4120,6 +4241,101 @@ mod tests {
         core.tick_compose(2000).await;
         assert_eq!(core.alerter.alerts_emitted(), 2);
         let _ = s;
+    }
+
+    // issue #183 part A: the ensure hook fires before a PG-dependent service starts and its
+    // outcome lands in history.db via the alerter sink (Rescued → ServiceBack).
+    // EnvGuard pins FUSION_CLIENT_KEY: client-key injection is fail-closed on the up path
+    // (issue #85), and CI has no gateway config.yaml fallback (same fix as the compose-order test).
+    #[tokio::test]
+    async fn test_issue183_pg_rescue_invoked_before_pg_dep_start() {
+        let _ck = crate::env_map::tests::EnvGuard::set("FUSION_CLIENT_KEY", "ck-pg-rescue");
+        let calls: Arc<Mutex<u32>> = Arc::new(Mutex::new(0));
+        let c_p = calls.clone();
+        let defs = vec![def("fusion-identity", Layer::App, 11450)];
+        let started: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+        let st_p = started.clone();
+        let mut core = SupervisorCore::new_with_fns(
+            defs,
+            fake_cfg(),
+            |_| ProbeResult::Unhealthy {
+                reason: crate::probe::UnhealthyReason::ConnectionRefused,
+            },
+            move |_svc, _cmd, _env: &[(String, String)]| {
+                *st_p.lock().unwrap() = true;
+                Ok(())
+            },
+        );
+        core.pg_rescue = Some(Arc::new(move || {
+            *c_p.lock().unwrap() += 1;
+            PgEnsure::Rescued
+        }));
+        core.up_all().await.unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            1,
+            "rescue ran exactly once before start"
+        );
+        assert!(*started.lock().unwrap(), "start proceeded after rescue");
+        assert!(matches!(core.runners[0].state, runner::State::Starting));
+        assert_eq!(
+            core.alerter.alerts_emitted(),
+            1,
+            "ServiceBack event recorded for the rescue"
+        );
+    }
+
+    // issue #183 part A: a failed rescue is fail-open — the start proceeds anyway (the
+    // runner relief gate owns the flat retry), and the failure is alerted (ServiceDown).
+    #[tokio::test]
+    async fn test_issue183_pg_rescue_failed_fails_open() {
+        let _ck = crate::env_map::tests::EnvGuard::set("FUSION_CLIENT_KEY", "ck-pg-rescue-f");
+        let defs = vec![def("fusion-identity", Layer::App, 11450)];
+        let started: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+        let st_p = started.clone();
+        let mut core = SupervisorCore::new_with_fns(
+            defs,
+            fake_cfg(),
+            |_| ProbeResult::Unhealthy {
+                reason: crate::probe::UnhealthyReason::ConnectionRefused,
+            },
+            move |_svc, _cmd, _env: &[(String, String)]| {
+                *st_p.lock().unwrap() = true;
+                Ok(())
+            },
+        );
+        core.pg_rescue = Some(Arc::new(|| PgEnsure::Failed));
+        core.up_all().await.unwrap();
+        assert!(*started.lock().unwrap(), "fail-open: start still proceeds");
+        assert_eq!(
+            core.alerter.alerts_emitted(),
+            1,
+            "ServiceDown event recorded for the failed rescue"
+        );
+    }
+
+    // issue #183 part A: services without a PG dependency never trigger the rescue.
+    #[tokio::test]
+    async fn test_issue183_pg_rescue_skipped_without_pg_dep() {
+        let _ck = crate::env_map::tests::EnvGuard::set("FUSION_CLIENT_KEY", "ck-pg-rescue-s");
+        let calls: Arc<Mutex<u32>> = Arc::new(Mutex::new(0));
+        let c_p = calls.clone();
+        let defs = vec![def("fusion-rag", Layer::Platform, 11436)];
+        let mut core = SupervisorCore::new_with_fns(
+            defs,
+            fake_cfg(),
+            |_| ProbeResult::Unhealthy {
+                reason: crate::probe::UnhealthyReason::ConnectionRefused,
+            },
+            move |_svc, _cmd, _env: &[(String, String)]| Ok(()),
+        );
+        core.pg_rescue = Some(Arc::new(move || {
+            *c_p.lock().unwrap() += 1;
+            PgEnsure::Rescued
+        }));
+        core.up_all().await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), 0, "no rescue for non-PG services");
+        assert_eq!(core.alerter.alerts_emitted(), 0);
     }
 
     // issue #8: compose enabled + a service depending on sidecars + .env missing FUSION_PG_PASSWORD

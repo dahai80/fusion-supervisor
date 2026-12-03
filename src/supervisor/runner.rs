@@ -7,6 +7,10 @@ use anyhow::Result;
 
 pub type ProbeFn = std::sync::Arc<dyn Fn() -> ProbeResult + Send + Sync>;
 pub type StartFn = std::sync::Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
+// issue #183: "is local postgres unreachable" check, injectable for determinism
+// (a real-socket check would flip test behavior per environment). Default = disabled
+// (always false); the production constructor wires the real 5432 TCP probe.
+pub type PgDownFn = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 
 // issue #122 phase-2: run the start closure per action mode (restart = one command; otherwise stop+start).
 pub(crate) fn run_start_verbs(f: &StartFn, is_restart: bool) -> Result<()> {
@@ -306,6 +310,8 @@ pub struct ServiceRunner {
     // stale pidfile; without the latch every tick would do: Healthy+dead pid → Unhealthy (ServiceDown is
     // deduped) → next tick probe recovers → ServiceBack (not deduped) → endless flapping alert storm.
     stale_pid_active: bool,
+    // issue #183: dependency-outage relief — "local postgres unreachable" check (see PgDownFn).
+    pub(crate) pg_down_fn: PgDownFn,
 }
 
 impl ServiceRunner {
@@ -340,7 +346,16 @@ impl ServiceRunner {
             stale_pid_active: false,
             probe_fn: std::sync::Arc::new(probe_fn),
             start_fn: std::sync::Arc::new(start_fn),
+            // issue #183: disabled by default (tests keep deterministic behavior); the
+            // production constructor overrides with the real 5432 reachability probe
+            pg_down_fn: std::sync::Arc::new(|| false),
         }
+    }
+
+    // issue #183: true when this service hard-depends on local postgres AND postgres is
+    // unreachable right now. Drives both relief gates (due-branch + mark_start_failed).
+    fn pg_dep_down(&self) -> bool {
+        crate::dep_map::native_pg_dep(&self.def.name) && (self.pg_down_fn)()
     }
 
     // One supervision step. now_ts = unix sec (injected, deterministic).
@@ -625,6 +640,21 @@ impl ServiceRunner {
                             return;
                         }
                         self.restart_after = None;
+                        // issue #183: dependency-outage relief — while local postgres is down a
+                        // PG-dependent service cannot start no matter how many times we retry.
+                        // Burn no caps (a dependency outage is not the service's fault): defer on
+                        // a flat 300s cadence, one warn per cycle (the evidence trail for the outage
+                        // window). Exit-78 config-fatality still surfaces — apply_exec_result books
+                        // config_fail_streak + ServiceConfigFatal on every exec attempt.
+                        if self.pg_dep_down() {
+                            self.restart_after = Some(now_ts + crate::dep_map::PG_DEP_RETRY_SEC);
+                            tracing::warn!(
+                                svc = %self.def.name,
+                                retry_sec = crate::dep_map::PG_DEP_RETRY_SEC,
+                                "postgres unreachable, restart deferred without cap accounting (dependency outage)"
+                            );
+                            return;
+                        }
                         // issue #47: in an exit-78 config-fatal retry — consumes neither crash-window
                         // nor start-fail quota; the invoke_start failure branch below keeps counting
                         // config_fail_streak
@@ -893,6 +923,23 @@ impl ServiceRunner {
             self.state = State::Failed;
             return false;
         }
+        // issue #183: dependency-outage relief — a start failure while local postgres is down
+        // is expected (the service cannot reach its DB). Flat 300s retry, no start-fail streak
+        // accounting; the due branch keeps deferring until postgres returns, then normal
+        // start-retry flow resumes with a clean counter.
+        if self.pg_dep_down() {
+            self.state = State::Unhealthy;
+            self.fail_streak = RESTART_FAIL_STREAK;
+            self.start_retry = true;
+            self.restart_after = Some(now_ts + crate::dep_map::PG_DEP_RETRY_SEC);
+            tracing::warn!(
+                svc = %self.def.name,
+                retry_sec = crate::dep_map::PG_DEP_RETRY_SEC,
+                err = %err_msg,
+                "start failed while postgres is down, flat retry scheduled (no cap accounting)"
+            );
+            return true;
+        }
         self.state = State::Unhealthy;
         // Fill the failure streak directly so the next tick enters the scheduling branch
         self.fail_streak = RESTART_FAIL_STREAK;
@@ -1138,6 +1185,98 @@ mod tests {
     fn store() -> HistoryStore {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         HistoryStore::open(tmp.path()).unwrap()
+    }
+
+    // issue #183: due-branch relief — gateway with postgres down defers on a flat 300s
+    // cadence without burning the crash window; once postgres returns, the normal crash
+    // flow resumes (crash recorded, restart exec parked).
+    #[tokio::test]
+    async fn test_issue183_pg_dep_down_relief_in_due_branch() {
+        let (_, _, pf, sf) = harness(ProbeResult::Unhealthy {
+            reason: UnhealthyReason::ConnectionRefused,
+        });
+        let mut d = def();
+        d.name = "fusion-gateway".into();
+        let mut r = ServiceRunner::new(d, "restart", pf, sf, RestartPolicy::new(300, 5, 30));
+        r.pg_down_fn = Arc::new(|| true);
+        r.state = State::Unhealthy;
+        r.fail_streak = RESTART_FAIL_STREAK;
+        r.restart_after = Some(1000); // due at tick 2000
+        let s = store();
+        let mut al = Alerter::new(300, String::new());
+
+        // tick while postgres down: deferred, no crash accounting, no exec parked
+        r.tick(2000, &s, &mut al).await.unwrap();
+        assert!(matches!(r.state, State::Unhealthy));
+        assert_eq!(
+            r.restart_after,
+            Some(2000 + crate::dep_map::PG_DEP_RETRY_SEC)
+        );
+        assert_eq!(r.policy.crash_count(), 0, "no crash recorded while PG down");
+        assert!(
+            r.take_pending_exec().is_none(),
+            "no restart exec while PG down"
+        );
+
+        // postgres returns: due tick resumes the normal crash flow
+        r.pg_down_fn = Arc::new(|| false);
+        r.tick(2000 + crate::dep_map::PG_DEP_RETRY_SEC, &s, &mut al)
+            .await
+            .unwrap();
+        assert_eq!(r.policy.crash_count(), 1, "crash recorded once PG is back");
+        assert!(matches!(r.state, State::Restarting));
+        assert!(r.take_pending_exec().is_some(), "restart exec parked");
+    }
+
+    // issue #183: mark_start_failed relief — a start failure while postgres is down
+    // schedules a flat 300s retry without touching start_fail_streak (the START_FAIL_CAP
+    // can never burn on a dependency outage); config-fatal (exit 78) still terminal-Fails.
+    #[test]
+    fn test_issue183_pg_dep_down_relief_in_mark_start_failed() {
+        let (_, _, pf, sf) = harness(ProbeResult::Unhealthy {
+            reason: UnhealthyReason::ConnectionRefused,
+        });
+        let mut d = def();
+        d.name = "fusion-identity".into();
+        let mut r = ServiceRunner::new(d, "restart", pf, sf, RestartPolicy::new(300, 5, 30));
+        r.pg_down_fn = Arc::new(|| true);
+
+        for i in 0..15 {
+            let scheduled = r.mark_start_failed("exit code=1: connection refused", 1000 + i);
+            assert!(scheduled, "flat retry always scheduled while PG down");
+            assert!(matches!(r.state, State::Unhealthy));
+            assert!(r.start_retry);
+            assert_eq!(
+                r.start_fail_streak, 0,
+                "no start-fail accounting while PG down"
+            );
+            assert_eq!(
+                r.restart_after,
+                Some(1000 + i + crate::dep_map::PG_DEP_RETRY_SEC)
+            );
+        }
+
+        // exit 78 remains config-fatal even with PG down (config error is PG-independent)
+        let scheduled = r.mark_start_failed("exit code=78: bad config", 5000);
+        assert!(!scheduled);
+        assert!(matches!(r.state, State::Failed));
+
+        // PG back: normal start-retry accounting resumes
+        let (_, _, pf2, sf2) = harness(ProbeResult::Unhealthy {
+            reason: UnhealthyReason::ConnectionRefused,
+        });
+        let mut d2 = def();
+        d2.name = "fusion-identity".into();
+        let mut r2 = ServiceRunner::new(d2, "restart", pf2, sf2, RestartPolicy::new(300, 5, 30));
+        r2.pg_down_fn = Arc::new(|| false);
+        r2.mark_start_failed("exit code=1: connection refused", 1000);
+        // mark_start_failed primes the retry flow; the streak increments at the due tick
+        assert!(r2.start_retry, "normal start-retry flow when PG is up");
+        assert_eq!(
+            r2.restart_after,
+            Some(1005),
+            "escalated curve, not flat 300"
+        );
     }
 
     #[tokio::test]

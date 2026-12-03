@@ -30,9 +30,41 @@ pub fn deps_for(name: &str) -> &'static [&'static str] {
     table.get(name).map(|v| v.as_slice()).unwrap_or(&[])
 }
 
+// issue #183: native-plane services that hard-depend on local postgres (127.0.0.1:5432).
+// The compose dep-gate (deps_for) covers the container plane only; native-only deploys
+// (the default) had no dependency awareness — a boot with postgres down burned the full
+// crash/start-fail retry budget of every PG-backed service (gateway/identity production
+// episode 2026-12-03: 41min PG gap, identity terminal Failed, gateway down until 13:41).
+pub fn native_pg_dep(name: &str) -> bool {
+    matches!(
+        name,
+        "fusion-gateway" | "fusion-identity" | "fusion-cowork" | "fusion-model-hub"
+    )
+}
+
+// issue #183: flat retry cadence while a PG dependency is down — dependency-outage relief
+// (no crash/start-fail cap accounting). Not the service's fault; re-probe every 300s until
+// postgres returns, then normal crash recovery resumes.
+pub const PG_DEP_RETRY_SEC: u64 = 300;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_issue183_native_pg_dep() {
+        for name in [
+            "fusion-gateway",
+            "fusion-identity",
+            "fusion-cowork",
+            "fusion-model-hub",
+        ] {
+            assert!(native_pg_dep(name), "{name} depends on local postgres");
+        }
+        for name in ["fusion-mlx", "fusion-rag", "fusion-fake", ""] {
+            assert!(!native_pg_dep(name), "{name} must not be a PG dep");
+        }
+    }
 
     #[test]
     fn test_identity_deps_postgres() {

@@ -282,8 +282,8 @@ fn qdrant_reachable() -> bool {
 }
 
 // issue #78 addendum: local PG (127.0.0.1:5432) reachability probe (corroborates
-// trust auth).
-fn pg_reachable() -> bool {
+// trust auth). pub(crate): issue #183 reuses it for the PG rescue + relief gate.
+pub(crate) fn pg_reachable() -> bool {
     tcp_reachable(5432, "postgres")
 }
 
