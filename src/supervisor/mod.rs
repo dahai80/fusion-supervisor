@@ -4245,8 +4245,11 @@ mod tests {
 
     // issue #183 part A: the ensure hook fires before a PG-dependent service starts and its
     // outcome lands in history.db via the alerter sink (Rescued → ServiceBack).
+    // EnvGuard pins FUSION_CLIENT_KEY: client-key injection is fail-closed on the up path
+    // (issue #85), and CI has no gateway config.yaml fallback (same fix as the compose-order test).
     #[tokio::test]
     async fn test_issue183_pg_rescue_invoked_before_pg_dep_start() {
+        let _ck = crate::env_map::tests::EnvGuard::set("FUSION_CLIENT_KEY", "ck-pg-rescue");
         let calls: Arc<Mutex<u32>> = Arc::new(Mutex::new(0));
         let c_p = calls.clone();
         let defs = vec![def("fusion-identity", Layer::App, 11450)];
@@ -4286,6 +4289,7 @@ mod tests {
     // runner relief gate owns the flat retry), and the failure is alerted (ServiceDown).
     #[tokio::test]
     async fn test_issue183_pg_rescue_failed_fails_open() {
+        let _ck = crate::env_map::tests::EnvGuard::set("FUSION_CLIENT_KEY", "ck-pg-rescue-f");
         let defs = vec![def("fusion-identity", Layer::App, 11450)];
         let started: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
         let st_p = started.clone();
@@ -4313,6 +4317,7 @@ mod tests {
     // issue #183 part A: services without a PG dependency never trigger the rescue.
     #[tokio::test]
     async fn test_issue183_pg_rescue_skipped_without_pg_dep() {
+        let _ck = crate::env_map::tests::EnvGuard::set("FUSION_CLIENT_KEY", "ck-pg-rescue-s");
         let calls: Arc<Mutex<u32>> = Arc::new(Mutex::new(0));
         let c_p = calls.clone();
         let defs = vec![def("fusion-rag", Layer::Platform, 11436)];
