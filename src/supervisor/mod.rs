@@ -3356,7 +3356,10 @@ mod tests {
         core.up_all().await.unwrap();
         let calls = calls_ref.lock().unwrap();
         // Order: ensure_engine (issue #185) then up_sidecar first, up_business last
-        assert_eq!(calls[0], "ensure_engine", "engine ensure runs first (issue #185)");
+        assert_eq!(
+            calls[0], "ensure_engine",
+            "engine ensure runs first (issue #185)"
+        );
         assert_eq!(calls[1], "up_sidecar", "sidecar starts first");
         assert_eq!(
             calls[calls.len() - 1],
