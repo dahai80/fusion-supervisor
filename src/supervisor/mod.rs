@@ -116,6 +116,9 @@ pub struct SupervisorCore {
     // docker subprocess; re-querying per tick inside poll_interval would double-spawn under the lock
     // (tick_compose already queried once) — reuse the last result; one tick of staleness is acceptable.
     compose_any_failed: bool,
+    // issue #185: episode latch for compose ps() failures (engine down) — alert once per
+    // outage episode instead of one WARN per tick; cleared on the first successful ps().
+    compose_ps_fail_latched: bool,
 }
 
 impl SupervisorCore {
@@ -212,6 +215,7 @@ impl SupervisorCore {
             // issue #139: start with an empty gate (dedup cursor not persisted — window resets after process restart, acceptable)
             ingest_gate: crate::ingest::IngestGate::default(),
             compose_any_failed: false,
+            compose_ps_fail_latched: false,
         })
     }
 
@@ -295,12 +299,47 @@ impl SupervisorCore {
             // issue #139: start with an empty gate (dedup cursor not persisted — window resets after process restart, acceptable)
             ingest_gate: crate::ingest::IngestGate::default(),
             compose_any_failed: false,
+            compose_ps_fail_latched: false,
         }
     }
 
     // up: compose plane first (sidecar), native in layer order, business containers last.
     // enabled=false skips compose, native only (preserves single-node dev behavior).
     pub async fn up_all(&mut self) -> Result<()> {
+        // 0. issue #185: ordered first step — the docker engine (OrbStack) must be up
+        //    before any compose command; a dead engine used to silently skip the whole
+        //    container plane (compose ps/up spawn failures).
+        if let Some(cb) = &self.compose {
+            match cb.ensure_engine() {
+                Ok(true) => {
+                    tracing::info!("up: docker engine brought up by supervisor (OrbStack start)");
+                    let _ = self
+                        .alerter
+                        .alert(crate::alert::Alert {
+                            service: "orbstack".to_string(),
+                            kind: crate::alert::AlertKind::ServiceBack,
+                            detail: "docker engine brought up by supervisor (issue #185)"
+                                .to_string(),
+                            ts: now_unix(),
+                        })
+                        .await;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::error!(err = %e, "docker engine ensure failed, compose plane unavailable");
+                    let _ = self
+                        .alerter
+                        .alert(crate::alert::Alert {
+                            service: "orbstack".to_string(),
+                            kind: crate::alert::AlertKind::ServiceDown,
+                            detail: format!("docker engine ensure failed: {e} (issue #185)"),
+                            ts: now_unix(),
+                        })
+                        .await;
+                    anyhow::bail!("docker engine ensure failed: {e}");
+                }
+            }
+        }
         // 1. compose sidecar first (traefik/redis/postgres/qdrant), wait for healthy
         if let Some(cb) = &self.compose {
             tracing::info!("up: compose sidecar plane first");
@@ -1281,9 +1320,34 @@ impl SupervisorCore {
             return;
         };
         let cs = match cb.ps() {
-            Ok(cs) => cs,
+            Ok(cs) => {
+                // issue #185: ps recovered → close the engine-outage episode (re-arm the latch)
+                if self.compose_ps_fail_latched {
+                    self.compose_ps_fail_latched = false;
+                    tracing::info!("compose ps recovered, docker engine outage episode closed");
+                }
+                cs
+            }
             Err(e) => {
-                tracing::warn!(err = %e, "compose ps failed (skipping container supervision this round)");
+                // issue #185: alert once per outage episode (ServiceDown dedup alone is not
+                // enough — it re-fires every 5min while a dead engine keeps failing ps every tick)
+                if !self.compose_ps_fail_latched {
+                    self.compose_ps_fail_latched = true;
+                    tracing::error!(err = %e, "compose ps failed, docker engine unreachable (container supervision paused)");
+                    let _ = self
+                        .alerter
+                        .alert(crate::alert::Alert {
+                            service: "orbstack".to_string(),
+                            kind: crate::alert::AlertKind::ServiceDown,
+                            detail: format!(
+                                "docker engine unreachable during tick: {e} (issue #185)"
+                            ),
+                            ts: now_ts,
+                        })
+                        .await;
+                } else {
+                    tracing::debug!(err = %e, "compose ps still failing (episode alert already emitted)");
+                }
                 return;
             }
         };
@@ -3291,8 +3355,12 @@ mod tests {
         );
         core.up_all().await.unwrap();
         let calls = calls_ref.lock().unwrap();
-        // Order: up_sidecar first, up_business last
-        assert_eq!(calls[0], "up_sidecar", "sidecar starts first");
+        // Order: ensure_engine (issue #185) then up_sidecar first, up_business last
+        assert_eq!(
+            calls[0], "ensure_engine",
+            "engine ensure runs first (issue #185)"
+        );
+        assert_eq!(calls[1], "up_sidecar", "sidecar starts first");
         assert_eq!(
             calls[calls.len() - 1],
             "up_business",
@@ -3928,6 +3996,130 @@ mod tests {
             "overlay env should reach start_fn, got {:?}",
             *env
         );
+    }
+
+    // issue #185: up_all ensures the docker engine first — ensure_engine is called before
+    // up_sidecar; the Ok(false) default (engine already up) records no alert.
+    #[tokio::test]
+    async fn test_issue185_up_all_ensures_engine_first() {
+        let _g = env_lock();
+        let mut cfg = fake_cfg();
+        cfg.compose.enabled = true;
+        let fake = Box::new(FakeCompose::new());
+        let calls = fake.calls.clone();
+        let mut core = SupervisorCore::new_with_fns_and_compose(
+            vec![def("fusion-mlx", Layer::Core, 11434)],
+            cfg,
+            |_| ProbeResult::Unhealthy {
+                reason: crate::probe::UnhealthyReason::ConnectionRefused,
+            },
+            |_svc, _cmd, _env: &[(String, String)]| Ok(()),
+            Some(fake),
+        );
+        core.up_all().await.unwrap();
+        let calls = calls.lock().unwrap().clone();
+        let ensure_idx = calls
+            .iter()
+            .position(|c| c == "ensure_engine")
+            .expect("ensure_engine must be called during up_all");
+        let sidecar_idx = calls
+            .iter()
+            .position(|c| c == "up_sidecar")
+            .expect("up_sidecar must be called during up_all");
+        assert!(
+            ensure_idx < sidecar_idx,
+            "engine ensure must precede up_sidecar, calls: {calls:?}"
+        );
+        assert_eq!(
+            core.alerter.alerts_emitted(),
+            0,
+            "already-up engine records no alert"
+        );
+    }
+
+    // issue #185: an engine rescued by ensure_engine emits ServiceBack (evidence trail).
+    #[tokio::test]
+    async fn test_issue185_engine_rescued_alerts_back() {
+        let _g = env_lock();
+        let mut cfg = fake_cfg();
+        cfg.compose.enabled = true;
+        let fake = Box::new(FakeCompose::new());
+        fake.set_engine_result(Ok(true));
+        let mut core = SupervisorCore::new_with_fns_and_compose(
+            vec![def("fusion-mlx", Layer::Core, 11434)],
+            cfg,
+            |_| ProbeResult::Healthy { latency_ms: 5 },
+            |_svc, _cmd, _env: &[(String, String)]| Ok(()),
+            Some(fake),
+        );
+        core.up_all().await.unwrap();
+        assert_eq!(
+            core.alerter.alerts_emitted(),
+            1,
+            "ServiceBack recorded for the rescued engine"
+        );
+    }
+
+    // issue #185: an engine that never comes up fails the up loudly (fail-loud, no silent
+    // container-plane skip) and emits ServiceDown.
+    #[tokio::test]
+    async fn test_issue185_engine_ensure_fail_bails_loud() {
+        let _g = env_lock();
+        let mut cfg = fake_cfg();
+        cfg.compose.enabled = true;
+        let fake = Box::new(FakeCompose::new());
+        fake.set_engine_result(Err(anyhow::anyhow!("engine never came up")));
+        let mut core = SupervisorCore::new_with_fns_and_compose(
+            vec![def("fusion-mlx", Layer::Core, 11434)],
+            cfg,
+            |_| ProbeResult::Healthy { latency_ms: 5 },
+            |_svc, _cmd, _env: &[(String, String)]| Ok(()),
+            Some(fake),
+        );
+        let res = core.up_all().await;
+        assert!(res.is_err(), "dead engine must fail the up visibly");
+        assert_eq!(
+            core.alerter.alerts_emitted(),
+            1,
+            "ServiceDown recorded for the failed engine ensure"
+        );
+    }
+
+    // issue #185: tick_compose ps failure (dead engine) alerts once per outage episode,
+    // not once per tick; recovery closes the episode and re-arms the latch.
+    #[tokio::test]
+    async fn test_issue185_tick_ps_fail_alerts_once_per_episode() {
+        let mut cfg = fake_cfg();
+        cfg.compose.enabled = true;
+        let fake = Box::new(FakeCompose::new());
+        fake.set_ps_error(Some("Cannot connect to the Docker daemon".into()));
+        let ps_error = fake.ps_error.clone();
+        let mut core = SupervisorCore::new_with_fns_and_compose(
+            vec![def("fusion-mlx", Layer::Core, 11434)],
+            cfg,
+            |_| ProbeResult::Healthy { latency_ms: 5 },
+            |_svc, _cmd, _env: &[(String, String)]| Ok(()),
+            Some(fake),
+        );
+        let s = core.store.clone();
+        core.tick_compose(1000).await;
+        core.tick_compose(1015).await;
+        core.tick_compose(1030).await;
+        assert_eq!(
+            core.alerter.alerts_emitted(),
+            1,
+            "one ServiceDown per engine outage episode, not one per tick"
+        );
+        // engine back: latch re-arms
+        *ps_error.lock().unwrap() = None;
+        core.tick_compose(1045).await;
+        assert_eq!(core.alerter.alerts_emitted(), 1);
+        assert!(!core.compose_ps_fail_latched, "latch cleared on recovery");
+        // and a fresh outage alerts again (past the ServiceDown 300s dedup window)
+        *ps_error.lock().unwrap() = Some("Cannot connect to the Docker daemon".into());
+        core.tick_compose(2000).await;
+        assert_eq!(core.alerter.alerts_emitted(), 2);
+        let _ = s;
     }
 
     // issue #8: compose enabled + a service depending on sidecars + .env missing FUSION_PG_PASSWORD

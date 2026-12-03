@@ -61,6 +61,12 @@ impl ContainerStatus {
 
 // Compose backend trait: production = real docker, tests = fake.
 pub trait ComposeBackend: Send + Sync {
+    // issue #185: ordered first step — make sure the docker engine (OrbStack on the Mac
+    // host) is reachable before any compose command. Ok(false) = already up / not applicable
+    // (test backends); Ok(true) = engine was down and this call brought it up.
+    fn ensure_engine(&self) -> Result<bool> {
+        Ok(false)
+    }
     // up the sidecar plane (traefik/redis/postgres/qdrant), wait for health
     fn up_sidecar(&self) -> Result<()>;
     // up business containers (model-hub/cowork)
@@ -80,6 +86,20 @@ pub struct DockerCompose {
     pub sidecar_file: PathBuf,
     pub business_file: PathBuf,
     pub env_file: PathBuf,
+}
+
+// issue #185: how long to wait for the docker engine after an OrbStack start attempt.
+const ORBSTACK_START_TIMEOUT_SEC: u64 = 60;
+
+// issue #185: docker engine reachability probe (a cheap `docker info`).
+fn engine_reachable() -> bool {
+    match std::process::Command::new("docker").arg("info").output() {
+        Ok(out) => out.status.success(),
+        Err(e) => {
+            tracing::info!(err = %e, "docker info spawn failed, engine treated as unreachable");
+            false
+        }
+    }
 }
 
 impl DockerCompose {
@@ -126,6 +146,51 @@ impl DockerCompose {
 }
 
 impl ComposeBackend for DockerCompose {
+    // issue #185: engine ensure — probe `docker info`; when down, start OrbStack
+    // (`orb start`, fallback `open -a OrbStack`) and wait up to 60s for the engine.
+    // Ordered first step of the compose plane: sidecar containers cannot come up on a
+    // dead engine, and OS-level auto-start of OrbStack is not guaranteed (containers are
+    // restart=no manual-start since 2026-11-10). Fail-loud: an engine that never comes
+    // up is an Err — the caller alerts and the up fails visibly instead of silently
+    // skipping the whole container plane.
+    fn ensure_engine(&self) -> Result<bool> {
+        if engine_reachable() {
+            return Ok(false);
+        }
+        tracing::warn!("docker engine unreachable, attempting to start OrbStack");
+        let attempt = std::process::Command::new("orb")
+            .arg("start")
+            .output()
+            .or_else(|_| {
+                std::process::Command::new("open")
+                    .args(["-a", "OrbStack"])
+                    .output()
+            });
+        match attempt {
+            Ok(out) => {
+                tracing::info!(status = %out.status, "OrbStack start command issued");
+            }
+            Err(e) => {
+                anyhow::bail!(
+                    "cannot start OrbStack (both `orb start` and `open -a OrbStack` failed): {e}"
+                );
+            }
+        }
+        for waited in 1..=ORBSTACK_START_TIMEOUT_SEC {
+            if engine_reachable() {
+                tracing::info!(
+                    waited_s = waited,
+                    "docker engine reachable after OrbStack start"
+                );
+                return Ok(true);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        anyhow::bail!(
+            "docker engine still unreachable after {ORBSTACK_START_TIMEOUT_SEC}s OrbStack start wait"
+        )
+    }
+
     fn up_sidecar(&self) -> Result<()> {
         self.check_env()?;
         // sidecar services first; --wait for healthchecks to pass
@@ -306,6 +371,10 @@ pub mod test_support {
     pub struct FakeCompose {
         pub calls: Arc<Mutex<Vec<String>>>,
         pub containers: Arc<Mutex<Vec<ContainerStatus>>>,
+        // issue #185: when set, ensure_engine returns this instead of the Ok(false) default
+        pub engine_result: Arc<Mutex<Option<Result<bool>>>>,
+        // issue #185: when set, ps() returns this error instead of the container list
+        pub ps_error: Arc<Mutex<Option<String>>>,
     }
 
     impl Default for FakeCompose {
@@ -319,14 +388,31 @@ pub mod test_support {
             Self {
                 calls: Arc::new(Mutex::new(Vec::new())),
                 containers: Arc::new(Mutex::new(Vec::new())),
+                engine_result: Arc::new(Mutex::new(None)),
+                ps_error: Arc::new(Mutex::new(None)),
             }
         }
         pub fn set_containers(&self, cs: Vec<ContainerStatus>) {
             *self.containers.lock().unwrap() = cs;
         }
+        // issue #185: record the ensure_engine call and control its outcome
+        pub fn set_engine_result(&self, r: Result<bool>) {
+            *self.engine_result.lock().unwrap() = Some(r);
+        }
+        // issue #185: make ps() fail (simulates a dead docker engine during tick)
+        pub fn set_ps_error(&self, e: Option<String>) {
+            *self.ps_error.lock().unwrap() = e;
+        }
     }
 
     impl ComposeBackend for FakeCompose {
+        fn ensure_engine(&self) -> Result<bool> {
+            self.calls.lock().unwrap().push("ensure_engine".into());
+            match self.engine_result.lock().unwrap().take() {
+                Some(r) => r,
+                None => Ok(false),
+            }
+        }
         fn up_sidecar(&self) -> Result<()> {
             self.calls.lock().unwrap().push("up_sidecar".into());
             Ok(())
@@ -340,6 +426,9 @@ pub mod test_support {
             Ok(())
         }
         fn ps(&self) -> Result<Vec<ContainerStatus>> {
+            if let Some(e) = self.ps_error.lock().unwrap().clone() {
+                anyhow::bail!("{e}");
+            }
             Ok(self.containers.lock().unwrap().clone())
         }
         fn logs(&self, service: &str) -> Result<String> {
