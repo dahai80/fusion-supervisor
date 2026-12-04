@@ -291,7 +291,9 @@ async fn dispatch(
             // on the port collision; the probe hit the old process and returned "ok" without replacing code.
             // The result carries old/new pidfile PIDs as replacement evidence.
             // issue #122: stop/start exec all outside the lock; only verify (bounded probing) holds it.
-            let (old_pid, stop_job) = {
+            // issue #187: restart-capable scripts (restart_cmd == "restart") skip the supervisor stop —
+            // one "restart" verb exec (gateway #776 blue-green lives inside the script).
+            let (old_pid, stop_job, script_restart) = {
                 let mut c = core.lock().await;
                 match c.prepare_restart(&svc).await {
                     Err(e) => {
@@ -305,8 +307,20 @@ async fn dispatch(
                     Ok(v) => v,
                 }
             };
-            let stop_res = stop_job.run().await;
-            let jobs = {
+            let jobs = if script_restart {
+                let mut c = core.lock().await;
+                match c.build_restart_jobs(&svc, "restart").await {
+                    Err(e) => {
+                        tracing::warn!(svc = %svc, err = %e, "manual restart fail (jobs)");
+                        return make_error(-32000, &format!("restart fail: {e}"), req.id);
+                    }
+                    Ok(jobs) => jobs,
+                }
+            } else {
+                let stop_res = stop_job
+                    .expect("stop job present for non-script-restart")
+                    .run()
+                    .await;
                 let mut c = core.lock().await;
                 match c.restart_after_stop(&svc, stop_res).await {
                     Err(e) => {

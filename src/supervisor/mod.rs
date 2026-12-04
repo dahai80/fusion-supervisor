@@ -281,9 +281,13 @@ impl SupervisorCore {
                 // start half of restart/rollout invisible to tests)
                 let sf = start_fn.clone();
                 let name = d.name.clone();
+                // issue #187: same derivation as the production constructor — tests
+                // must see the real restart capability of each service, not a
+                // hardcoded "restart" (stop+start services take the two-phase flow)
+                let restart_cmd = crate::probe_map::restart_cmd_for(&d.name).to_string();
                 runner::ServiceRunner::new(
                     d,
-                    "restart",
+                    &restart_cmd,
                     move || pf(&ProbeSpec::tcp(0)),
                     move |verb: &str| sf(&name, verb, &[]),
                     policy::RestartPolicy::new(
@@ -837,25 +841,54 @@ impl SupervisorCore {
     // issue #122: the RPC path now goes through the three phases (prepare → outside-lock exec → finish); this
     // orchestrator is for internal/test use only — holding the lock matches the old semantics.
     pub async fn restart_one(&mut self, name: &str) -> Result<(Option<u32>, Option<u32>)> {
-        let (old_pid, stop_job) = self.prepare_restart(name).await?;
-        let stop_res = stop_job.run().await;
-        let jobs = self.restart_after_stop(name, stop_res).await?;
-        let mut res = Ok(());
-        for job in &jobs {
-            if let Err(e) = job.run().await {
-                res = Err(e);
-                break;
+        let (old_pid, stop_job, _script_restart) = self.prepare_restart(name).await?;
+        let res = if let Some(stop_job) = stop_job {
+            let stop_res = stop_job.run().await;
+            let jobs = self.restart_after_stop(name, stop_res).await?;
+            let mut res = Ok(());
+            for job in &jobs {
+                if let Err(e) = job.run().await {
+                    res = Err(e);
+                    break;
+                }
             }
-        }
+            res
+        } else {
+            // issue #187: restart-capable script (restart_cmd == "restart") — the
+            // script's own restart verb is authoritative (gateway #776 blue-green:
+            // replacement binds alongside the old process, old drains only after
+            // the new one is healthy). A supervisor-side stop here would kill the
+            // old process before the replacement boots and reintroduce the
+            // client-visible outage the script restart exists to remove.
+            tracing::info!(svc = %name, "restart: script owns the restart verb, single invocation (no supervisor stop)");
+            let jobs = self.build_restart_jobs(name, "restart").await?;
+            let mut res = Ok(());
+            for job in &jobs {
+                if let Err(e) = job.run().await {
+                    res = Err(e);
+                    break;
+                }
+            }
+            res
+        };
         self.finish_restart(name, old_pid, res).await
     }
 
     // Phase 1 (under lock): reset counters/schedule + assemble the stop job (no exec).
-    pub async fn prepare_restart(&mut self, name: &str) -> Result<(Option<u32>, StartJob)> {
+    pub async fn prepare_restart(
+        &mut self,
+        name: &str,
+    ) -> Result<(Option<u32>, Option<StartJob>, bool)> {
         if !self.runners.iter().any(|r| r.def.name == name) {
             anyhow::bail!("unknown service: {name}");
         }
         let old_pid = read_pidfile_pid(name);
+        let script_restart = self
+            .runners
+            .iter()
+            .find(|r| r.def.name == name)
+            .map(|r| r.restart_cmd == "restart")
+            .unwrap_or(false);
         if let Some(r) = self.runners.iter_mut().find(|r| r.def.name == name) {
             r.policy.reset();
             r.start_fail_streak = 0;
@@ -864,18 +897,25 @@ impl SupervisorCore {
             // replaced the process, the due tick spawns another, and the double instance fights over the port
             // with the loser dying instantly (observed chain restarts old_pid=40281 → new_pid=42476 40s later).
             r.restart_after = None;
-            r.state = runner::State::Stopped;
+            if !script_restart {
+                r.state = runner::State::Stopped;
+            }
+        }
+        if script_restart {
+            // issue #187: script owns the restart verb — no supervisor-side stop.
+            return Ok((old_pid, None, true));
         }
         tracing::info!(svc = %name, old_pid, "restart: stopping old process");
         Ok((
             old_pid,
-            StartJob {
+            Some(StartJob {
                 service: name.to_string(),
                 verb: "stop",
                 env: Vec::new(),
                 timeout: self.cfg.start_timeout_sec,
                 start_fn: self.start_fn.clone(),
-            },
+            }),
+            false,
         ))
     }
 
@@ -896,8 +936,23 @@ impl SupervisorCore {
             .iter()
             .find(|r| r.def.name == name)
             .ok_or_else(|| anyhow::anyhow!("unknown service: {name}"))?;
-        // Same semantics as the runner invoke_start closure: shell registration env resolution; on failure
-        // only ERROR + continue with empty env (restart-type exec needs the shared venv / key injection, #34/#80)
+        let verb = if r.restart_cmd == "restart" {
+            "restart"
+        } else {
+            "start"
+        };
+        self.build_restart_jobs(name, verb).await
+    }
+
+    // issue #187: assemble the start/restart exec job (env resolution shared by the
+    // stop+start flow and the script-restart flow). Same semantics as the runner
+    // invoke_start closure: shell registration env; on failure only ERROR + continue
+    // with empty env (restart-type exec needs the shared venv / key injection, #34/#80).
+    pub async fn build_restart_jobs(
+        &mut self,
+        name: &str,
+        verb: &'static str,
+    ) -> Result<Vec<StartJob>> {
         let env_file = self.cfg.compose.env_file.clone();
         let env: Vec<(String, String)> = match crate::env_map::shell_env_for(name, &env_file) {
             Ok(m) => m.into_iter().collect(),
@@ -911,25 +966,13 @@ impl SupervisorCore {
         env.extend(crate::env_map::overlay_env_for(name));
         let timeout = self.cfg.start_timeout_sec;
         let start_fn = self.start_fn.clone();
-        let mut jobs = Vec::new();
-        if r.restart_cmd == "restart" {
-            jobs.push(StartJob {
-                service: name.to_string(),
-                verb: "restart",
-                env,
-                timeout,
-                start_fn,
-            });
-        } else {
-            jobs.push(StartJob {
-                service: name.to_string(),
-                verb: "start",
-                env,
-                timeout,
-                start_fn: start_fn.clone(),
-            });
-        }
-        Ok(jobs)
+        Ok(vec![StartJob {
+            service: name.to_string(),
+            verb,
+            env,
+            timeout,
+            start_fn,
+        }])
     }
 
     // Phase 3 (under lock): apply the start result to the state machine + pid replacement evidence.
@@ -4647,6 +4690,9 @@ mod tests {
     // restart_one: stop → port released (probe flips unhealthy) → start, verb order stop+start
     #[tokio::test]
     async fn test_issue96_restart_stops_then_starts() {
+        // issue #187: stop+start services (Daemon spec / no script restart verb) keep the
+        // two-phase flow — fusion-cowork-web has a start_map Daemon spec, so restart_cmd
+        // is "stop+start". fusion-mlx (script restart verb) moved to test_issue187.
         let probe_q: Arc<Mutex<std::collections::VecDeque<ProbeResult>>> = Arc::new(Mutex::new(
             [
                 ProbeResult::Healthy { latency_ms: 1 },
@@ -4661,7 +4707,7 @@ mod tests {
         let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let cp = calls.clone();
         let mut core = SupervisorCore::new_with_fns(
-            vec![def("fusion-mlx", Layer::Core, 11434)],
+            vec![def("fusion-cowork-web", Layer::App, 11461)],
             fake_cfg(),
             move |_: &ProbeSpec| {
                 pq.lock()
@@ -4675,14 +4721,49 @@ mod tests {
             },
         );
         core.runners[0].state = runner::State::Healthy;
+        let (old_pid, new_pid) = core.restart_one("fusion-cowork-web").await.unwrap();
+        // Test env may share the operator's real ~/.fusion-sv/pids (HOME-derived) —
+        // assert the plumbing (pidfile read before / after) rather than a literal.
+        let file_pid = std::fs::read_to_string(crate::start_map::pid_path("fusion-cowork-web"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        assert_eq!(old_pid, file_pid);
+        assert_eq!(new_pid, file_pid, "start_fn is a fake, pidfile unchanged");
+        let got = calls.lock().unwrap().clone();
+        assert_eq!(
+            got,
+            vec!["fusion-cowork-web/stop", "fusion-cowork-web/start"],
+            "stop+start services: supervisor stops, then starts"
+        );
+        assert!(matches!(core.runners[0].state, runner::State::Starting));
+    }
+
+    // issue #187: restart-capable scripts (restart_cmd == "restart") — RPC restart issues
+    // the single script "restart" verb and never a supervisor-side stop. The script owns
+    // the replacement flow (gateway #776 blue-green: replacement binds alongside the old
+    // process; a supervisor stop first would reintroduce the client-visible outage).
+    #[tokio::test]
+    async fn test_issue187_script_restart_single_invocation() {
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cp = calls.clone();
+        let mut core = SupervisorCore::new_with_fns(
+            vec![def("fusion-mlx", Layer::Core, 11434)],
+            fake_cfg(),
+            move |_: &ProbeSpec| ProbeResult::Healthy { latency_ms: 1 },
+            move |svc, cmd, _env| {
+                cp.lock().unwrap().push(format!("{svc}/{cmd}"));
+                Ok(())
+            },
+        );
+        core.runners[0].state = runner::State::Healthy;
         let (old_pid, new_pid) = core.restart_one("fusion-mlx").await.unwrap();
-        assert_eq!(old_pid, None, "no pidfile in the test environment");
+        assert_eq!(old_pid, None);
         assert_eq!(new_pid, None);
         let got = calls.lock().unwrap().clone();
         assert_eq!(
             got,
-            vec!["fusion-mlx/stop", "fusion-mlx/restart"],
-            "restart should really stop + invoke_start"
+            vec!["fusion-mlx/restart"],
+            "script restart: exactly one exec, no supervisor stop"
         );
         assert!(matches!(core.runners[0].state, runner::State::Starting));
     }
@@ -4725,13 +4806,14 @@ mod tests {
     }
 
     // restart_one: stop ineffective (port stays Healthy) → re-issue stop ×2 inside the window (issue #134);
-    // still held → bail, never start, never return ok
+    // still held → bail, never start, never return ok. issue #187: stop+start service
+    // (fusion-cowork-web Daemon spec) — restart-capable scripts no longer take this path.
     #[tokio::test(start_paused = true)]
     async fn test_issue96_restart_bails_when_stop_ineffective() {
         let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let cp = calls.clone();
         let mut core = SupervisorCore::new_with_fns(
-            vec![def("fusion-mlx", Layer::Core, 11434)],
+            vec![def("fusion-cowork-web", Layer::App, 11461)],
             fake_cfg(),
             |_| ProbeResult::Healthy { latency_ms: 1 },
             move |svc, cmd, _env| {
@@ -4740,19 +4822,24 @@ mod tests {
             },
         );
         core.runners[0].state = runner::State::Healthy;
-        let res = core.restart_one("fusion-mlx").await;
+        let res = core.restart_one("fusion-cowork-web").await;
         assert!(res.is_err(), "an ineffective stop should bail");
         let got = calls.lock().unwrap().clone();
         assert_eq!(
             got,
-            vec!["fusion-mlx/stop", "fusion-mlx/stop", "fusion-mlx/stop"],
+            vec![
+                "fusion-cowork-web/stop",
+                "fusion-cowork-web/stop",
+                "fusion-cowork-web/stop"
+            ],
             "old process not dead: first stop + 2 re-issues inside the window, no start (prevents double-start / fake replacement)"
         );
         assert!(matches!(core.runners[0].state, runner::State::Stopped));
     }
 
     // issue #134: a script-type stop is slower than the first verification — after the re-issued stop releases the port,
-    // the restart completes normally (tolerant-window semantics)
+    // the restart completes normally (tolerant-window semantics). issue #187: stop+start
+    // service (fusion-cowork-web) — restart-capable scripts skip the supervisor stop entirely.
     #[tokio::test(start_paused = true)]
     async fn test_issue134_stop_reissue_recovers() {
         // i=0..8 probes Healthy (9 times), stop re-issued at i=8, port released from i=9
@@ -4761,7 +4848,7 @@ mod tests {
         let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let cp = calls.clone();
         let mut core = SupervisorCore::new_with_fns(
-            vec![def("fusion-mlx", Layer::Core, 11434)],
+            vec![def("fusion-cowork-web", Layer::App, 11461)],
             fake_cfg(),
             move |_: &ProbeSpec| {
                 let n = pn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -4779,11 +4866,15 @@ mod tests {
             },
         );
         core.runners[0].state = runner::State::Healthy;
-        core.restart_one("fusion-mlx").await.unwrap();
+        core.restart_one("fusion-cowork-web").await.unwrap();
         let got = calls.lock().unwrap().clone();
         assert_eq!(
             got,
-            vec!["fusion-mlx/stop", "fusion-mlx/stop", "fusion-mlx/restart"],
+            vec![
+                "fusion-cowork-web/stop",
+                "fusion-cowork-web/stop",
+                "fusion-cowork-web/start"
+            ],
             "after the re-issued stop releases the port → the new process starts normally"
         );
     }
