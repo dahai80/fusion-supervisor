@@ -151,6 +151,8 @@ pub fn render_status_json(core: &SupervisorCore) -> String {
                 "name": e.name, "state": e.state, "port": e.port, "plane": e.plane,
                 // issue #112: most recent restart-class event (mirrors the UDS status output)
                 "last_restart": e.last_restart,
+                // issue #189: live service pid (pidfile pid, else the port listener)
+                "pid": e.pid,
             })
         })
         .collect();
