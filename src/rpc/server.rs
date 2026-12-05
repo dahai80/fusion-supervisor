@@ -119,6 +119,8 @@ async fn dispatch(
                         "name": e.name, "state": e.state, "port": e.port, "plane": e.plane,
                         // issue #112: most recent restart-class event (CLI status table column)
                         "last_restart": e.last_restart,
+                        // issue #189: live service pid (pidfile pid, else the port listener)
+                        "pid": e.pid,
                     })
                 })
                 .collect();
