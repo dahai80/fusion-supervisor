@@ -75,6 +75,11 @@ pub struct StatusEntry {
     // None = no record (never restarted / manual event missing), omitted when serializing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_restart: Option<String>,
+    // issue #189: live process pid — pidfile pid when alive, else the registered-port listener
+    // (adopted/foreign instance). Filled by the tick preflight; None = unknown/not running.
+    // Distinguishes the service pid from the ManualStop caller pid shown in last_restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
 }
 
 // PRD app-tiering: /api/v1/boot row. pinned=None means no personal override (registry boot field applies).
@@ -827,11 +832,28 @@ impl SupervisorCore {
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
+        // issue #189: last-resort escalation before giving up — the pidfile-tracked stop and
+        // both re-issues were ineffective, but the operator must keep a working restart path.
+        // Kill listeners owned by this service's repo dir (attribution per #110, foreign owners
+        // skipped with a note; the command self-bounds at ~5s per pid). Bounded extra wait under
+        // the lock, same magnitude as the re-issue window above.
+        if port > 0 {
+            if let Err(e) = (self.start_fn)(name, "stop_orphans", &[]) {
+                tracing::warn!(svc = %name, err = %e, "stop escalation failed (probing once more before bail)");
+            }
+            for _ in 0..12 {
+                if !matches!((self.probe_fn)(&spec), ProbeResult::Healthy { .. }) {
+                    tracing::info!(svc = %name, "stop confirmed after escalation: port released");
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
         let holder = port_holder_pid(port)
             .map(|p| format!(", pid={p}"))
             .unwrap_or_default();
         anyhow::bail!(
-            "port still held after stop (old process not replaced, stop re-issue ineffective): {name}:{port}{holder}"
+            "port still held after stop (old process not replaced, stop re-issue + owned-listener escalation ineffective): {name}:{port}{holder}"
         )
     }
 
@@ -1177,6 +1199,7 @@ impl SupervisorCore {
                 port: r.def.port,
                 plane: "native".into(),
                 last_restart: None,
+                pid: r.cached_pid,
             })
             .collect();
         if let Some(cb) = &self.compose {
@@ -1189,6 +1212,7 @@ impl SupervisorCore {
                             port: c.port(),
                             plane: "compose".into(),
                             last_restart: None,
+                            pid: None,
                         });
                     }
                 }
@@ -1241,6 +1265,34 @@ impl SupervisorCore {
                 && let Some(r) = self.runners.iter_mut().find(|r| r.def.name == name)
             {
                 r.cached_probe = Some(result);
+            }
+        }
+        // issue #189: live pid resolution — same concurrent preflight pattern. The pidfile pid
+        // wins when alive; a Healthy service with a missing/dead pidfile resolves the
+        // registered-port listener (read-only lsof — adopted/foreign instance). Non-Healthy
+        // services never trigger the lsof fallback (no per-tick lsof spam for the down fleet).
+        let mut pid_jobs: Vec<(String, Option<u32>, u16, bool)> = Vec::new();
+        for r in &self.runners {
+            let tracked = read_pidfile_pid(&r.def.name);
+            let resolve = tracked.is_none() && r.state == runner::State::Healthy && r.def.port > 0;
+            pid_jobs.push((r.def.name.clone(), tracked, r.def.port, resolve));
+        }
+        let mut pset = tokio::task::JoinSet::new();
+        for (name, tracked, port, resolve) in pid_jobs {
+            pset.spawn_blocking(move || {
+                let pid = match tracked {
+                    Some(p) if runner::process_alive(p as i32) => Some(p),
+                    _ if resolve => port_holder_pid_num(port),
+                    _ => None,
+                };
+                (name, pid)
+            });
+        }
+        while let Some(joined) = pset.join_next().await {
+            if let Ok((name, pid)) = joined
+                && let Some(r) = self.runners.iter_mut().find(|r| r.def.name == name)
+            {
+                r.cached_pid = pid;
             }
         }
     }
@@ -2177,6 +2229,12 @@ fn read_pidfile_pid(svc: &str) -> Option<u32> {
 // stop-verification failure messages — never used to kill (kill-safety #110: no pattern-kill path).
 // lsof missing / port 0 / unregistered → None.
 fn port_holder_pid(port: u16) -> Option<String> {
+    port_holder_pid_num(port).map(|p| p.to_string())
+}
+
+// issue #189: numeric form of the same read-only listener query — preflight pid resolution
+// (status face) reuses it. Never used to kill.
+fn port_holder_pid_num(port: u16) -> Option<u32> {
     if port == 0 {
         return None;
     }
@@ -2187,7 +2245,7 @@ fn port_holder_pid(port: u16) -> Option<String> {
         .ok()?;
     let s = String::from_utf8_lossy(&out.stdout);
     let first = s.lines().map(str::trim).find(|l| !l.is_empty())?;
-    (!first.is_empty()).then(|| first.to_string())
+    first.parse::<u32>().ok()
 }
 
 // issue #183 part A: production ensure hook — probe 127.0.0.1:5432; when unreachable,
@@ -2230,6 +2288,43 @@ fn real_pg_ensure() -> PgEnsure {
 }
 
 fn real_start_pair(svc: &str, cmd: &str, env_overrides: &[(String, String)]) -> Result<()> {
+    // issue #189: supervisor-internal stop escalation verb — kill the service's own port
+    // listeners (cwd/cmdline attribution per #110, TERM→grace→KILL, bounded inside the script).
+    // Runs regardless of start spec: an ineffective pidfile stop must not leave the operator
+    // without a working restart path. Foreign port owners are never touched.
+    if cmd == "stop_orphans" {
+        let port = crate::manifest::registered_port(svc).unwrap_or(0);
+        let sh = crate::start_map::owned_port_kill_cmd(svc, port);
+        if sh.is_empty() {
+            tracing::debug!(svc, "stop_orphans skipped: no registered port to anchor on");
+            return Ok(());
+        }
+        tracing::info!(
+            svc,
+            port,
+            "exec owned-port orphan cleanup (stop escalation)"
+        );
+        return match std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&sh)
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            Ok(o) if o.status.success() => {
+                let err = String::from_utf8_lossy(&o.stderr);
+                if !err.trim().is_empty() {
+                    tracing::warn!(svc, notes = %err.trim(), "orphan cleanup attribution notes");
+                }
+                Ok(())
+            }
+            Ok(o) => anyhow::bail!(
+                "exit code={}: {}",
+                o.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&o.stderr).trim()
+            ),
+            Err(e) => anyhow::bail!("orphan cleanup spawn failed: {e}"),
+        };
+    }
     match crate::start_map::start_spec_for(svc) {
         Some(spec) => exec_start_spec(svc, &spec, cmd, env_overrides),
         None => {
@@ -4830,11 +4925,66 @@ mod tests {
             vec![
                 "fusion-cowork-web/stop",
                 "fusion-cowork-web/stop",
-                "fusion-cowork-web/stop"
+                "fusion-cowork-web/stop",
+                // issue #189: escalation fires once before the bail (fake start_fn records it
+                // and no-ops — the real implementation runs the owned-port cleanup script).
+                "fusion-cowork-web/stop_orphans",
             ],
-            "old process not dead: first stop + 2 re-issues inside the window, no start (prevents double-start / fake replacement)"
+            "old process not dead: first stop + 2 re-issues + escalation inside the window, no start (prevents double-start / fake replacement)"
         );
         assert!(matches!(core.runners[0].state, runner::State::Stopped));
+    }
+
+    // issue #189: status carries the live service pid from the preflight cache — distinct
+    // from the ManualStop caller pid quoted inside last_restart.
+    #[test]
+    fn test_issue189_status_entry_carries_cached_pid() {
+        let mut core = SupervisorCore::new_with_fns(
+            vec![def("fusion-cowork-web", Layer::App, 11461)],
+            fake_cfg(),
+            |_| ProbeResult::Unhealthy {
+                reason: crate::probe::UnhealthyReason::ConnectionRefused,
+            },
+            |_, _, _| Ok(()),
+        );
+        core.runners[0].cached_pid = Some(4242);
+        let rows = core.status_all();
+        let row = rows.iter().find(|r| r.name == "fusion-cowork-web").unwrap();
+        assert_eq!(row.pid, Some(4242));
+        core.runners[0].cached_pid = None;
+        let rows = core.status_all();
+        let row = rows.iter().find(|r| r.name == "fusion-cowork-web").unwrap();
+        assert_eq!(row.pid, None);
+    }
+
+    // issue #189: preflight pid resolution — alive pidfile pid wins; missing pidfile on a
+    // non-Healthy service stays None (no lsof fallback outside the Healthy state).
+    #[tokio::test]
+    async fn test_issue189_preflight_resolves_tracked_pid() {
+        let svc = "test-issue189-pid-svc";
+        let mut core = SupervisorCore::new_with_fns(
+            vec![def(svc, Layer::App, 0)],
+            fake_cfg(),
+            |_| ProbeResult::Healthy { latency_ms: 1 },
+            |_, _, _| Ok(()),
+        );
+        core.runners[0].state = runner::State::Healthy;
+        let pid_path = crate::start_map::pid_path(svc);
+        std::fs::create_dir_all(pid_path.parent().unwrap()).ok();
+        std::fs::write(&pid_path, format!("{}\n", std::process::id())).unwrap();
+        core.preflight_probes().await;
+        assert_eq!(
+            core.runners[0].cached_pid,
+            Some(std::process::id()),
+            "alive pidfile pid should surface as the cached status pid"
+        );
+        // dead pid + non-Healthy state → None without listener resolution
+        std::fs::write(&pid_path, "999999999\n").unwrap();
+        core.runners[0].state = runner::State::Stopped;
+        core.runners[0].cached_pid = Some(1);
+        core.preflight_probes().await;
+        assert_eq!(core.runners[0].cached_pid, None);
+        std::fs::remove_file(&pid_path).ok();
     }
 
     // issue #134: a script-type stop is slower than the first verification — after the re-issued stop releases the port,

@@ -5,6 +5,9 @@ use tabled::{Table, Tabled};
 struct Row {
     service: String,
     state: String,
+    // issue #189: live service pid ("-" = unknown/not running) — distinct from the
+    // ManualStop caller pid quoted in last_restart.
+    pid: String,
     port: u16,
     plane: String,
     // issue #112: most recent restart-class event (AutoRestart/ManualStart/ManualStop)
@@ -17,6 +20,7 @@ pub fn print_status(entries: &[StatusEntry]) {
         .map(|e| Row {
             service: e.name.clone(),
             state: e.state.clone(),
+            pid: e.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
             port: e.port,
             plane: e.plane.clone(),
             last_restart: e.last_restart.clone().unwrap_or_default(),
