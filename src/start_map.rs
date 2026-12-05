@@ -330,7 +330,6 @@ pub fn daemon_start_cmd(spec: &StartSpec, svc: &str) -> Option<String> {
 //    This repo has no pkill/grep pattern-kill paths — pgrep is used for read-only detection only (runner.rs).
 pub fn daemon_stop_cmd(svc: &str, port: Option<u16>) -> String {
     let pid = pid_path(svc);
-    let repo_dir = crate::manifest::name_to_dir(svc);
     let mut cmd = format!(
         "p=$(cat '{pid}' 2>/dev/null || true); \
          if [ -n \"$p\" ]; then \
@@ -349,35 +348,63 @@ pub fn daemon_stop_cmd(svc: &str, port: Option<u16>) -> String {
         pid = pid.display()
     );
     if let Some(port) = port {
-        cmd.push_str(&format!(
-            "; \
-             p2=$(lsof -ti tcp:{port} -sTCP:LISTEN 2>/dev/null || true); \
-             if [ -n \"$p2\" ]; then \
-               for q in $p2; do \
-                 cw=$(lsof -a -p \"$q\" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'); \
-                 cl=$(ps -o command= -p \"$q\" 2>/dev/null || true); \
-                 case \"$cw|$cl\" in \
-                   *'{repo}'*) \
-                     kill \"$q\" 2>/dev/null || true; \
-                     i=0; while kill -0 \"$q\" 2>/dev/null && [ $i -lt 25 ]; do sleep 0.2; i=$((i+1)); done; \
-                     kill -0 \"$q\" 2>/dev/null && kill -9 \"$q\" 2>/dev/null || true; \
-                     ;; \
-                   *) \
-                     echo \"skip port {port} listener $q: not owned by {repo}\" >&2; \
-                     ;; \
-                 esac; \
-               done; \
-             fi",
-            port = port,
-            repo = repo_dir
-        ));
+        let seg = owned_port_kill_cmd(svc, port);
+        if !seg.is_empty() {
+            cmd.push_str("; ");
+            cmd.push_str(&seg);
+        }
     }
     cmd
+}
+
+// issue #189: port-anchored orphan cleanup shared by daemon_stop_cmd and the supervisor-side
+// stop escalation (real_start_pair "stop_orphans" verb). Kills listeners whose cwd or cmdline
+// matches the service repo dir (attribution per kill-safety #110 — no pattern-kill, foreign
+// owners are skipped with a stderr note); TERM → 5s grace → KILL per pid. Empty string when
+// port is 0 (unregistered service / no port to anchor on).
+pub fn owned_port_kill_cmd(svc: &str, port: u16) -> String {
+    if port == 0 {
+        return String::new();
+    }
+    let repo_dir = crate::manifest::name_to_dir(svc);
+    format!(
+        "p2=$(lsof -ti tcp:{port} -sTCP:LISTEN 2>/dev/null || true); \
+         if [ -n \"$p2\" ]; then \
+           for q in $p2; do \
+             cw=$(lsof -a -p \"$q\" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'); \
+             cl=$(ps -o command= -p \"$q\" 2>/dev/null || true); \
+             case \"$cw|$cl\" in \
+               *'{repo}'*) \
+                 kill \"$q\" 2>/dev/null || true; \
+                 i=0; while kill -0 \"$q\" 2>/dev/null && [ $i -lt 25 ]; do sleep 0.2; i=$((i+1)); done; \
+                 kill -0 \"$q\" 2>/dev/null && kill -9 \"$q\" 2>/dev/null || true; \
+                 ;; \
+               *) \
+                 echo \"skip port {port} listener $q: not owned by {repo}\" >&2; \
+                 ;; \
+             esac; \
+           done; \
+         fi",
+        port = port,
+        repo = repo_dir
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // issue #189: shared owned-port cleanup command — attribution markers, TERM→KILL escalation,
+    // repo-dir anchoring; port 0 (unregistered) produces an empty command (caller skips exec).
+    #[test]
+    fn test_issue189_owned_port_kill_cmd() {
+        let cmd = owned_port_kill_cmd("fusion-cowork-web", 11461);
+        assert!(cmd.contains("lsof -ti tcp:11461 -sTCP:LISTEN"), "{cmd}");
+        assert!(cmd.contains("fusion-cowork"), "{cmd}");
+        assert!(cmd.contains("not owned by fusion-cowork"), "{cmd}");
+        assert!(cmd.contains("kill -9"), "{cmd}");
+        assert_eq!(owned_port_kill_cmd("fusion-cowork-web", 0), "");
+    }
 
     // caffeinate companion table: gupiao has it, other services do not
     #[test]

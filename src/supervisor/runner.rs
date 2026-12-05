@@ -98,7 +98,7 @@ fn exit_code_of(err_msg: &str) -> Option<i32> {
 
 // issue #111: PID liveness — `kill -0` semantics (no kill, probe only). kill unavailable → true
 // (pass-open, falls back to pre-fix behavior; don't misjudge an outage just because the tool is missing).
-fn process_alive(pid: i32) -> bool {
+pub(crate) fn process_alive(pid: i32) -> bool {
     match std::process::Command::new("kill")
         .arg("-0")
         .arg(pid.to_string())
@@ -291,6 +291,10 @@ pub struct ServiceRunner {
     // issue #123: pre-run probe cache — filled by tick_all's concurrent preflight, taken by tick (None = probe live).
     // Avoids lock-held serial probes pinning the lock for N×2s on a degraded fleet.
     pub(crate) cached_probe: Option<ProbeResult>,
+    // issue #189: live process pid for the status face — pidfile pid when alive, else the
+    // registered-port listener (adopted/foreign instance, Healthy services only). Filled by
+    // the tick preflight (concurrent, outside the core lock); status_all only reads it.
+    pub cached_pid: Option<u32>,
     // issue #122 phase-2: due crash-restart exec moved out of the core lock. tick's due branch only parks
     // the job (records old_pid + action mode), collect_pending_execs takes it for lock-free execution, finish backfills.
     // Some(true) = restart command, Some(false) = stop+start; exec_in_flight prevents tick re-entry
@@ -338,6 +342,7 @@ impl ServiceRunner {
             start_fail_streak: 0,
             start_retry: false,
             cached_probe: None,
+            cached_pid: None,
             pending_exec: None,
             pending_old_pid: None,
             exec_in_flight: false,
