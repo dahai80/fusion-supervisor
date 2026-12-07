@@ -42,6 +42,9 @@ pub enum AlertKind {
     // samples during a CI-runner activity window. Episode-latched at the source (one alert per breach
     // episode), not deduped here.
     LoginLatencyBreach,
+    // issue #192: pg_stat_activity ClientWrite wedge — a dump/client session writing to a dead
+    // or stalled consumer holds ACCESS SHARE locks and blocks schema changes. Not deduped.
+    PgClientWedge,
 }
 
 impl AlertKind {
@@ -62,6 +65,7 @@ impl AlertKind {
             AlertKind::JobFailed => "JobFailed",
             AlertKind::External => "External",
             AlertKind::LoginLatencyBreach => "LoginLatencyBreach",
+            AlertKind::PgClientWedge => "PgClientWedge",
         }
     }
 }
