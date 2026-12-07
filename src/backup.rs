@@ -11,6 +11,7 @@ use crate::store::HistoryStore;
 use anyhow::{Context, Result, bail};
 use flate2::Compression;
 use flate2::write::GzEncoder;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -84,10 +85,13 @@ pub fn real_dump_fn(timeout_sec: u64) -> DumpFn {
             .with_context(|| format!("clone dump stderr handle {}", err_path.display()))?;
         // issue #192: own process group — timeout kill takes down pg_dumpall AND its pg_dump
         // worker children in one shot (kill(-pgid)), no orphaned workers left holding locks.
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
         cmd.args(args)
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::from(err_for_child))
-            .process_group(0);
+            .stderr(std::process::Stdio::from(err_for_child));
         if let Ok(pw) = std::env::var("FUSION_PG_PASSWORD")
             && !pw.is_empty()
         {
@@ -107,6 +111,7 @@ pub fn real_dump_fn(timeout_sec: u64) -> DumpFn {
         // (a late kill of a dead pid is ESRCH-harmless, but the flag also rules out pid reuse).
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(unix)]
         let pid = child.id() as i32;
         if timeout_sec > 0 {
             let done2 = done.clone();
@@ -115,14 +120,19 @@ pub fn real_dump_fn(timeout_sec: u64) -> DumpFn {
                 std::thread::sleep(std::time::Duration::from_secs(timeout_sec));
                 if !done2.load(std::sync::atomic::Ordering::SeqCst) {
                     timed_out2.store(true, std::sync::atomic::Ordering::SeqCst);
-                    tracing::warn!(
-                        pid,
-                        timeout_sec,
-                        "dump child exceeded timeout, SIGKILL process group"
-                    );
-                    unsafe {
-                        libc::kill(pid, libc::SIGKILL);
-                        libc::kill(-pid, libc::SIGKILL);
+                    // Windows hosts never deploy the supervisor (windows-check is compile-only);
+                    // the process-group kill is unix-only.
+                    #[cfg(unix)]
+                    {
+                        tracing::warn!(
+                            pid,
+                            timeout_sec,
+                            "dump child exceeded timeout, SIGKILL process group"
+                        );
+                        unsafe {
+                            libc::kill(pid, libc::SIGKILL);
+                            libc::kill(-pid, libc::SIGKILL);
+                        }
                     }
                 }
             });
