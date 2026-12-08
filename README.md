@@ -37,6 +37,8 @@ fusion-sv status          # list all services + containers + state (native + com
 fusion-sv top             # live status table, 1s refresh
 fusion-sv up              # start all (compose sidecar → native layer order → compose business)
 fusion-sv down            # stop all (compose down → native reverse layer order)
+fusion-sv up <svc>        # start ONE service (issue #31) — probe-skips when already Healthy (idempotent; issue #195 CLI facade flags map here)
+fusion-sv down <svc>      # stop ONE service (issue #31) — records ManualStop, stays down (down-sticky #149)
 fusion-sv restart <svc>   # restart one native service (resets Failed state)
 fusion-sv logs <svc>      # tail last 50 lines (compose container logs OR native start.sh log)
 fusion-sv ping            # ping the daemon (alive check, prints pong)
@@ -45,6 +47,8 @@ fusion-sv rollout <svc>   # zero-downtime rollout: drain→stop→start→prewar
 fusion-sv backup          # one-shot backup: Postgres (pg_dumpall→gzip) + Qdrant snapshot → NAS — issue #10
 fusion-sv shutdown        # gracefully shut down the daemon over the UDS socket — issue #20
 ```
+
+**Client read-timeout guidance for `up`/`down` (issue #195).** A fleet-wide `up` runs layers serially, services within a layer concurrently capped at `max_concurrent_start` (default 4), each service bounded by `start_timeout_sec` (default 30) plus the probe. Worst case is roughly `Σ over layers: ceil(layer_size / 4) × (start_timeout_sec + probe_timeout)` — several minutes for the full 50+ fleet, and `down` similarly. RPC clients (e.g. the fusion-cli `fusion up` facade) must NOT use short read timeouts: a 5s client timeout EAGAIN'd (`os error 35`) while the daemon was still serially starting services. Either use a generous timeout (≥ the formula above) or no read timeout — the UDS call returns only when the whole wave settles; per-service operations (`up <svc>`/`down <svc>`/`restart <svc>`) are single-service bounded and return quickly.
 
 **FUSION_ROOT (required in practice).** Default start paths resolve as `bash $FUSION_ROOT/<repo>/start.sh`. `FUSION_ROOT` env wins; when unset the daemon falls back to its cwd — so `cd fusion-supervisor && fusion-sv daemon` resolves every default start path relative to the wrong directory and `up` fails closed with "脚本不存在" errors. Start the daemon from the monorepo root instead:
 
