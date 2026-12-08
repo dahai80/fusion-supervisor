@@ -582,7 +582,19 @@ impl BackupRunner {
     // (psql missing, connect refused) is an INFO skip, never a backup failure.
     async fn pg_wedge_check(&self, store: &HistoryStore, alerter: &mut Alerter, now_ts: u64) {
         let port = self.pg_port.to_string();
-        let mut args: Vec<&str> = vec!["-h", &self.pg_host, "-p", &port, "-At", "-c", PG_WEDGE_SQL];
+        // psql defaults to an OS-user-named database (live run 2026-12-08: psql: FATAL database
+        // "dahai" does not exist — pg_dumpall tolerates that, psql does not). Pin the DB.
+        let mut args: Vec<&str> = vec![
+            "-h",
+            &self.pg_host,
+            "-p",
+            &port,
+            "-d",
+            "postgres",
+            "-At",
+            "-c",
+            PG_WEDGE_SQL,
+        ];
         if let Some(u) = &self.pg_user {
             args.push("-U");
             args.push(u);
