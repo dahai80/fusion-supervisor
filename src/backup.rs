@@ -11,6 +11,8 @@ use crate::store::HistoryStore;
 use anyhow::{Context, Result, bail};
 use flate2::Compression;
 use flate2::write::GzEncoder;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -29,6 +31,23 @@ pub type NativeExecFn = Arc<dyn Fn(&str, &[&str]) -> Result<Vec<u8>> + Send + Sy
 // test=fake writing gzip directly.
 pub type DumpFn = Arc<dyn Fn(&str, &[&str], &Path) -> Result<u64> + Send + Sync>;
 
+// issue #192: read-only wedge query — sessions writing to a dead/stalled consumer hold
+// ACCESS SHARE locks and block other sessions' schema changes (2026-12-07 Mac incident:
+// a wedged pg_dumpall blocked fusion-gateway's ALTER TABLE for over an hour).
+const PG_WEDGE_SQL: &str = "SELECT pid FROM pg_stat_activity \
+     WHERE wait_event = 'ClientWrite' \
+     AND now() - query_start > interval '5 minutes' \
+     AND pid <> pg_backend_pid()";
+
+// issue #192: psql binary for the wedge query — same directory as the resolved pg_dumpall
+// (brew multi-version coexistence: pg_dumpall@16 must pair with psql@16), bare name fallback.
+fn psql_bin_for(pg_dump_bin: &str) -> String {
+    match pg_dump_bin.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/psql"),
+        None => "psql".to_string(),
+    }
+}
+
 // Read the tail of the dump stderr file (failure message carries the root cause, at most lines lines).
 fn read_file_tail(path: &Path, lines: usize) -> String {
     match std::fs::read_to_string(path) {
@@ -43,10 +62,14 @@ fn read_file_tail(path: &Path, lines: usize) -> String {
 
 // Prod streaming dump: spawn bin, gzip stdout chunk by chunk → out_path, collect the stderr tail.
 // Injects PGPASSWORD when FUSION_PG_PASSWORD is set (same semantics as real_native_exec).
-// Failure semantics: spawn failure / non-zero exit → bail (fail-closed alerting done by run()).
-pub fn real_dump_fn() -> DumpFn {
-    Arc::new(|bin: &str, args: &[&str], out_path: &Path| {
-        tracing::info!(bin, args = ?args, out = %out_path.display(), "exec dump (stream)");
+// issue #192: hard timeout — a wedged dump client (ClientWrite stall) holds ACCESS SHARE locks and
+// blocks other sessions' schema changes. The child gets its own process group (pg_dumpall spawns
+// pg_dump workers); at the deadline the whole group is SIGKILLed (kill by pgid — we own this child,
+// no pattern-kill) and the run fails closed with a "timed out" error. timeout_sec=0 disables.
+// Failure semantics: spawn failure / timeout / non-zero exit → bail (fail-closed alerting done by run()).
+pub fn real_dump_fn(timeout_sec: u64) -> DumpFn {
+    Arc::new(move |bin: &str, args: &[&str], out_path: &Path| {
+        tracing::info!(bin, args = ?args, out = %out_path.display(), timeout_sec, "exec dump (stream)");
         let mut cmd = std::process::Command::new(bin);
         // stderr goes to a file instead of inherit — under launchd inherited output lands in no log,
         // exit 1 unattributable (2026-11-09 incident: after PG-side cancel only exit Some(1) was visible).
@@ -60,6 +83,12 @@ pub fn real_dump_fn() -> DumpFn {
         let err_for_child = err_file
             .try_clone()
             .with_context(|| format!("clone dump stderr handle {}", err_path.display()))?;
+        // issue #192: own process group — timeout kill takes down pg_dumpall AND its pg_dump
+        // worker children in one shot (kill(-pgid)), no orphaned workers left holding locks.
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
         cmd.args(args)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::from(err_for_child));
@@ -77,6 +106,37 @@ pub fn real_dump_fn() -> DumpFn {
             let _ = child.wait();
             bail!("{bin} stdout unreadable");
         };
+        // issue #192: watchdog thread — sleeps the full deadline, then SIGKILLs the process group
+        // if the main thread has not finished reaping. done flag prevents firing after normal exit
+        // (a late kill of a dead pid is ESRCH-harmless, but the flag also rules out pid reuse).
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(unix)]
+        let pid = child.id() as i32;
+        if timeout_sec > 0 {
+            let done2 = done.clone();
+            let timed_out2 = timed_out.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(timeout_sec));
+                if !done2.load(std::sync::atomic::Ordering::SeqCst) {
+                    timed_out2.store(true, std::sync::atomic::Ordering::SeqCst);
+                    // Windows hosts never deploy the supervisor (windows-check is compile-only);
+                    // the process-group kill is unix-only.
+                    #[cfg(unix)]
+                    {
+                        tracing::warn!(
+                            pid,
+                            timeout_sec,
+                            "dump child exceeded timeout, SIGKILL process group"
+                        );
+                        unsafe {
+                            libc::kill(pid, libc::SIGKILL);
+                            libc::kill(-pid, libc::SIGKILL);
+                        }
+                    }
+                }
+            });
+        }
         let f = std::fs::File::create(out_path)
             .with_context(|| format!("create backup file {}", out_path.display()))?;
         let mut enc = GzEncoder::new(f, Compression::default());
@@ -93,14 +153,35 @@ pub fn real_dump_fn() -> DumpFn {
                 // Streaming phase failed: kill and reap the pg_dumpall child before returning
                 let _ = child.kill();
                 let _ = child.wait();
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
                 return Err(e);
             }
         };
         let out = child.wait().with_context(|| format!("wait {bin}"))?;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        if timed_out.load(std::sync::atomic::Ordering::SeqCst) && !out.success() {
+            #[cfg(unix)]
+            bail!(
+                "{bin} timed out after {timeout_sec}s (process group {pid} SIGKILLed) — \
+                 wedged dump client would hold PG locks indefinitely"
+            );
+            #[cfg(not(unix))]
+            bail!(
+                "{bin} timed out after {timeout_sec}s (SIGKILLed) — \
+                 wedged dump client would hold PG locks indefinitely"
+            );
+        }
         if !out.success() {
             // Attach the stderr tail to the error on failure (root cause visible in alerts/events)
             let tail = read_file_tail(&err_path, 20);
             bail!("{bin} failed: exit {:?}, stderr tail: {}", out.code(), tail);
+        }
+        if timed_out.load(std::sync::atomic::Ordering::SeqCst) {
+            // Timeout raced a clean exit — the child finished on its own; treat as success.
+            tracing::warn!(
+                bin,
+                "dump timeout raced normal exit, child finished cleanly"
+            );
         }
         Ok(n)
     })
@@ -200,6 +281,8 @@ pub struct BackupRunner {
     plane_native: bool,
     // issue #77: resolved native pg_dumpall path (config override or PATH)
     pg_dump_bin: String,
+    // issue #192: hard timeout for the dump child process group (seconds, 0 = disabled)
+    dump_timeout_sec: u64,
     // issue #77: native PG connection params; -U omitted when pg_user=None (default OS user)
     pg_host: String,
     pg_port: u16,
@@ -248,10 +331,11 @@ impl BackupRunner {
         Self {
             exec,
             native_exec: real_native_exec(),
-            dump_fn: real_dump_fn(),
+            dump_fn: real_dump_fn(cfg.dump_timeout_sec),
             compose_dump_args,
             plane_native,
             pg_dump_bin,
+            dump_timeout_sec: cfg.dump_timeout_sec,
             pg_host: cfg.native_pg_host.clone(),
             pg_port: cfg.native_pg_port,
             pg_user,
@@ -275,6 +359,7 @@ impl BackupRunner {
             plane_native: false,
             pg_dump_bin: "pg_dumpall".to_string(),
             pg_host: "127.0.0.1".to_string(),
+            dump_timeout_sec: 0,
             pg_port: 5432,
             pg_user: None,
             target,
@@ -301,6 +386,7 @@ impl BackupRunner {
             plane_native: true,
             pg_dump_bin: "pg_dumpall".to_string(),
             pg_host: "127.0.0.1".to_string(),
+            dump_timeout_sec: 0,
             pg_port: 5432,
             pg_user: None,
             target,
@@ -373,6 +459,13 @@ impl BackupRunner {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(now_ts);
+        // issue #192: pre-dump wedge check (native plane only) — pg_stat_activity rows stuck in
+        // ClientWrite for >5min hold ACCESS SHARE locks and can wedge THIS dump too. Alert only,
+        // never kill (the sessions may belong to the operator or other tools — killing them is
+        // not the backup job's call). Best-effort: psql missing / query failure → INFO skip.
+        if self.plane_native {
+            self.pg_wedge_check(store, alerter, now_ts).await;
+        }
         let pg_res = if self.plane_native {
             self.pg_dump_native(&pg_tmp)
         } else {
@@ -484,6 +577,60 @@ impl BackupRunner {
         Ok(())
     }
 
+    // issue #192: native-plane pre-dump wedge check — read-only pg_stat_activity query for
+    // sessions stuck in ClientWrite for more than 5 minutes. Alert + event on hit; any failure
+    // (psql missing, connect refused) is an INFO skip, never a backup failure.
+    async fn pg_wedge_check(&self, store: &HistoryStore, alerter: &mut Alerter, now_ts: u64) {
+        let port = self.pg_port.to_string();
+        let mut args: Vec<&str> = vec!["-h", &self.pg_host, "-p", &port, "-At", "-c", PG_WEDGE_SQL];
+        if let Some(u) = &self.pg_user {
+            args.push("-U");
+            args.push(u);
+        }
+        let bin = psql_bin_for(&self.pg_dump_bin);
+        let out = match (self.native_exec)(&bin, &args) {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::info!(err = %e, "pg wedge check skipped (psql unavailable or query failed)");
+                return;
+            }
+        };
+        let text = String::from_utf8_lossy(&out).into_owned();
+        let pids: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if pids.is_empty() {
+            return;
+        }
+        let detail = format!(
+            "pg_stat_activity ClientWrite wedge: pids={} stuck >5m before pg_dumpall \
+             (holds ACCESS SHARE locks, blocks schema changes; not killed by backup)",
+            pids.join(",")
+        );
+        tracing::warn!(detail);
+        if let Err(e) = store.record_event(
+            "postgres",
+            "PgClientWedge",
+            &detail,
+            now_ts,
+            "backup",
+            "warn",
+        ) {
+            tracing::warn!(err = %e, "wedge event write failed (non-fatal)");
+        }
+        let _ = alerter
+            .alert(Alert {
+                service: "postgres".to_string(),
+                kind: AlertKind::PgClientWedge,
+                detail: detail.clone(),
+                ts: now_ts,
+            })
+            .await;
+        tracing::warn!(pids = ?pids, "pg client wedge detected (alert emitted)");
+    }
+
     // issue #77: native-plane pg_dump — local pg_dumpall connects directly to brew PG (127.0.0.1:5432).
     // -U omitted when pg_user=None (pg_dumpall defaults to the OS user, the installing user under brew trust auth).
     // issue #115: stdout streams → gzip file (old impl buffered it whole, 2.2GB sat in daemon RSS).
@@ -499,6 +646,7 @@ impl BackupRunner {
             path = %out_path.display(),
             bytes = n,
             bin = %self.pg_dump_bin,
+            timeout_sec = self.dump_timeout_sec,
             "native pg_dumpall streamed to gzip file"
         );
         Ok(())
@@ -1344,6 +1492,134 @@ mod tests {
             .unwrap();
         assert!(out.status.success());
         assert_eq!(out.stdout, b"secret-pg-dump-content");
+    }
+
+    // issue #192: dump hard timeout — a child that never finishes gets its process group
+    // SIGKILLed at the deadline and the run fails closed with a "timed out" error.
+    #[test]
+    fn test_issue192_dump_timeout_kills_child() {
+        let started = std::time::Instant::now();
+        let res = (real_dump_fn(1))(
+            "/bin/sh",
+            &["-c", "echo start; sleep 30"],
+            &std::env::temp_dir().join("fusion-sv-issue192-timeout-test.out"),
+        );
+        assert!(res.is_err(), "wedged dump should fail");
+        let msg = res.unwrap_err().to_string();
+        assert!(
+            msg.contains("timed out after 1s"),
+            "err should name the timeout: {msg}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "timeout kill should unblock promptly, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    // issue #192: timeout disabled (0) — normal completion unaffected by the watchdog path.
+    #[test]
+    fn test_issue192_dump_no_timeout_normal_exit() {
+        let res = (real_dump_fn(0))(
+            "/bin/sh",
+            &["-c", "echo ok-dump-content"],
+            &std::env::temp_dir().join("fusion-sv-issue192-notimeout-test.out"),
+        );
+        assert!(res.is_ok(), "short dump should succeed: {res:?}");
+    }
+
+    // issue #192: psql binary pairs with the resolved pg_dumpall directory (brew multi-version).
+    #[test]
+    fn test_issue192_psql_bin_for() {
+        assert_eq!(
+            psql_bin_for("/opt/homebrew/opt/postgresql@16/bin/pg_dumpall"),
+            "/opt/homebrew/opt/postgresql@16/bin/psql"
+        );
+        assert_eq!(psql_bin_for("pg_dumpall"), "psql");
+    }
+
+    // issue #192: wedge check — ClientWrite rows found → PgClientWedge alert + warn event,
+    // backup still proceeds (alert only, never kills).
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn test_issue192_wedge_check_alerts_and_proceeds() {
+        let _g = crate::env_map::tests::env_lock();
+        let _d = EnvGuard::set("FUSION_BACKUP_DATE", "20261207");
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().to_path_buf();
+        let mut alerter = Alerter::new(0, String::new());
+        let store = mem_store();
+        let native: NativeExecFn = Arc::new(|bin: &str, _args: &[&str]| {
+            if bin == "psql" {
+                Ok(b"1234\n5678\n".to_vec())
+            } else {
+                bail!("docker not installed")
+            }
+        });
+        let mut runner = BackupRunner::new_native_with_exec(native, Some(target.clone()), 7)
+            .with_dump_fn(fake_dump(b"dump"));
+        runner.run(1000, &store, &mut alerter).await.unwrap();
+        assert!(alerter.alerts_emitted() >= 1, "wedge should emit an alert");
+        let evs = store.recent_events("postgres", 5).unwrap();
+        assert!(
+            evs.iter().any(|e| e.kind == "PgClientWedge"
+                && e.detail.contains("1234,5678")
+                && e.severity == "warn"),
+            "wedge event should be recorded, got {evs:?}"
+        );
+        // Backup itself still completed (alert only, never kills / never aborts)
+        assert!(target.join("fusion-pg-20261207.sql.gz").exists());
+    }
+
+    // issue #192: wedge check — psql unavailable → INFO skip, backup proceeds, no event.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn test_issue192_wedge_check_psql_missing_skips() {
+        let _g = crate::env_map::tests::env_lock();
+        let _d = EnvGuard::set("FUSION_BACKUP_DATE", "20261207");
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().to_path_buf();
+        let mut alerter = Alerter::new(0, String::new());
+        let store = mem_store();
+        let native: NativeExecFn =
+            Arc::new(|_bin: &str, _args: &[&str]| bail!("psql: command not found"));
+        let mut runner = BackupRunner::new_native_with_exec(native, Some(target.clone()), 7)
+            .with_dump_fn(fake_dump(b"dump"));
+        runner.run(1000, &store, &mut alerter).await.unwrap();
+        assert_eq!(
+            alerter.alerts_emitted(),
+            0,
+            "no wedge alert on psql absence"
+        );
+        assert!(target.join("fusion-pg-20261207.sql.gz").exists());
+    }
+
+    // issue #192: wedge check — no wedged rows → silent, no alert, no event.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn test_issue192_wedge_check_clean_silent() {
+        let _g = crate::env_map::tests::env_lock();
+        let _d = EnvGuard::set("FUSION_BACKUP_DATE", "20261207");
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().to_path_buf();
+        let mut alerter = Alerter::new(0, String::new());
+        let store = mem_store();
+        let native: NativeExecFn = Arc::new(|bin: &str, _args: &[&str]| {
+            if bin == "psql" {
+                Ok(b"\n".to_vec())
+            } else {
+                bail!("docker not installed")
+            }
+        });
+        let mut runner = BackupRunner::new_native_with_exec(native, Some(target.clone()), 7)
+            .with_dump_fn(fake_dump(b"dump"));
+        runner.run(1000, &store, &mut alerter).await.unwrap();
+        assert_eq!(alerter.alerts_emitted(), 0, "clean PG should be silent");
+        let evs = store.recent_events("postgres", 5).unwrap();
+        assert!(
+            !evs.iter().any(|e| e.kind == "PgClientWedge"),
+            "no wedge event expected, got {evs:?}"
+        );
     }
 
     // test_backup_schedule_triggers: schedule due → trigger one backup.

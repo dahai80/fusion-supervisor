@@ -49,6 +49,11 @@ pub struct Config {
     // newest N backups per natural week among prune candidates. 0 = disabled (old flat behavior). Default 0.
     #[serde(default)]
     pub backup_weekly_retention: u32,
+    // issue #192: pg_dumpall/pg_dump hard timeout (seconds). A wedged dump client (ClientWrite
+    // stall) holds ACCESS SHARE locks and blocks other sessions' schema changes — the dump child
+    // process group is SIGKILLed at the deadline and the run fails closed. 0 = disabled. Default 1800.
+    #[serde(default = "default_dump_timeout_sec")]
+    pub dump_timeout_sec: u64,
     // issue #37: history.db health-history/event retention days. The daemon periodically sweeps expired rows.
     #[serde(default = "default_history_retention_days")]
     pub history_retention_days: u32,
@@ -327,6 +332,10 @@ fn default_rollout_prewarm_timeout_sec() -> u64 {
 fn default_backup_schedule_sec() -> u64 {
     86400
 }
+fn default_dump_timeout_sec() -> u64 {
+    1800
+}
+
 fn default_backup_retention() -> u32 {
     7
 }
@@ -380,6 +389,7 @@ impl Default for Config {
             backup_schedule_sec: 86400,
             backup_retention: 7,
             backup_weekly_retention: 0,
+            dump_timeout_sec: default_dump_timeout_sec(),
             history_retention_days: 7,
             prune_schedule_sec: 3600,
             log_rotate_max_mb: default_log_rotate_max_mb(),
