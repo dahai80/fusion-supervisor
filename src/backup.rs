@@ -160,8 +160,14 @@ pub fn real_dump_fn(timeout_sec: u64) -> DumpFn {
         let out = child.wait().with_context(|| format!("wait {bin}"))?;
         done.store(true, std::sync::atomic::Ordering::SeqCst);
         if timed_out.load(std::sync::atomic::Ordering::SeqCst) && !out.success() {
+            #[cfg(unix)]
             bail!(
                 "{bin} timed out after {timeout_sec}s (process group {pid} SIGKILLed) — \
+                 wedged dump client would hold PG locks indefinitely"
+            );
+            #[cfg(not(unix))]
+            bail!(
+                "{bin} timed out after {timeout_sec}s (SIGKILLed) — \
                  wedged dump client would hold PG locks indefinitely"
             );
         }
