@@ -2780,6 +2780,9 @@ mod tests {
 
     // caffeinate companion: a pidfile pointing at a live process → assertion attaches; process dies → caffeinate exits
     // (absolute path passed directly, no ~ expansion — avoids the HOME global env race)
+    // macOS-only: the `caffeinate` binary does not exist on Linux/Windows (production
+    // spawn_caffeinate degrades to a WARN there; skip the attach assertion instead of failing).
+    #[cfg(target_os = "macos")]
     #[test]
     fn test_spawn_caffeinate_attaches_and_releases() {
         let dir = tempfile::tempdir().unwrap();
