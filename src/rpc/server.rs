@@ -540,7 +540,91 @@ async fn dispatch(
                 Err(e) => make_error(-32000, &e.to_string(), req.id),
             }
         }
+        // issue #199: memory-lease face. All arms lock the core briefly (pure state machine,
+        // no exec) — the lock discipline is unchanged.
+        Some(Method::LeaseAcquire) => {
+            if !core.lock().await.cfg.lease.enabled {
+                return make_error(
+                    -32000,
+                    "lease runtime disabled (set [lease] enabled = true)",
+                    req.id,
+                );
+            }
+            let p: crate::lease::LeaseAcquireParams =
+                match serde_json::from_value(req.params.clone()) {
+                    Ok(p) => p,
+                    Err(e) => return make_error(-32602, &format!("invalid params: {e}"), req.id),
+                };
+            let now_ms = now_ms_u64();
+            let mut c = core.lock().await;
+            let grant = c.lease.acquire(p, now_ms);
+            make_result(
+                serde_json::to_value(grant).unwrap_or_else(|_| json!({})),
+                req.id,
+            )
+        }
+        Some(Method::LeaseRenew) => {
+            if !core.lock().await.cfg.lease.enabled {
+                return make_error(
+                    -32000,
+                    "lease runtime disabled (set [lease] enabled = true)",
+                    req.id,
+                );
+            }
+            let p: crate::lease::LeaseRenewParams = match serde_json::from_value(req.params.clone())
+            {
+                Ok(p) => p,
+                Err(e) => return make_error(-32602, &format!("invalid params: {e}"), req.id),
+            };
+            let now_ms = now_ms_u64();
+            let mut c = core.lock().await;
+            let res = c.lease.renew(p, now_ms);
+            make_result(
+                serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                req.id,
+            )
+        }
+        Some(Method::LeaseRelease) => {
+            if !core.lock().await.cfg.lease.enabled {
+                return make_error(
+                    -32000,
+                    "lease runtime disabled (set [lease] enabled = true)",
+                    req.id,
+                );
+            }
+            let p: crate::lease::LeaseReleaseParams =
+                match serde_json::from_value(req.params.clone()) {
+                    Ok(p) => p,
+                    Err(e) => return make_error(-32602, &format!("invalid params: {e}"), req.id),
+                };
+            let now_ms = now_ms_u64();
+            let mut c = core.lock().await;
+            match c.lease.release(p, now_ms) {
+                Ok(()) => make_result(json!({"status": "RELEASED"}), req.id),
+                Err(e) => make_error(-32000, &e.to_string(), req.id),
+            }
+        }
+        Some(Method::LeaseState) => {
+            let c = core.lock().await;
+            if !c.cfg.lease.enabled {
+                return make_error(
+                    -32000,
+                    "lease runtime disabled (set [lease] enabled = true)",
+                    req.id,
+                );
+            }
+            let now_ms = now_ms_u64();
+            make_result(c.lease.state_json(now_ms), req.id)
+        }
     }
+}
+
+// issue #199: unix epoch milliseconds for the lease clock
+fn now_ms_u64() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 // issue #25: the HTTP face reuses the UDS dispatch — same token semantics, same orchestration logic,

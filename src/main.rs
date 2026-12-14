@@ -320,6 +320,8 @@ async fn run_daemon(cfg: Config) -> anyhow::Result<()> {
                     c.check_retention(now);
                     // issue #137: scheduled jobs (due → detached exec, cursor persisted)
                     c.dispatch_due_jobs(now);
+                    // issue #199: lease runtime tick (TTL reaper + watermark monitor; no-op unless enabled)
+                    c.check_leases(now.saturating_mul(1000)).await;
                     c.collect_pending_execs()
                 };
                 if !execs.is_empty() {

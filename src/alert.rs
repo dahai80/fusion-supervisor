@@ -45,6 +45,14 @@ pub enum AlertKind {
     // issue #192: pg_stat_activity ClientWrite wedge — a dump/client session writing to a dead
     // or stalled consumer holds ACCESS SHARE locks and blocks schema changes. Not deduped.
     PgClientWedge,
+    // issue #199: unified-memory watermark crossed into YELLOW (deny new sandbox leases).
+    // Tier-transition edge triggered at the source; not deduped, rate limiter guards floods.
+    MemoryWatermarkYellow,
+    // issue #199: watermark RED — breaker opens, sandbox leases revoked. Escalation (error).
+    MemoryWatermarkRed,
+    // issue #199: a lease was revoked (mode switch / pressure / budget / TTL) — audit signal
+    // for holders that do not poll lease.state. Not deduped.
+    LeaseRevoked,
 }
 
 impl AlertKind {
@@ -66,6 +74,9 @@ impl AlertKind {
             AlertKind::External => "External",
             AlertKind::LoginLatencyBreach => "LoginLatencyBreach",
             AlertKind::PgClientWedge => "PgClientWedge",
+            AlertKind::MemoryWatermarkYellow => "MemoryWatermarkYellow",
+            AlertKind::MemoryWatermarkRed => "MemoryWatermarkRed",
+            AlertKind::LeaseRevoked => "LeaseRevoked",
         }
     }
 }
@@ -145,10 +156,12 @@ impl Alerter {
     fn severity_of(kind: &AlertKind) -> &'static str {
         match kind {
             AlertKind::ContainerCrashLoop => "error",
-            // issue #47: config-fatal/fast-fail circuit breaker are escalation events; #137 job failure likewise
-            AlertKind::ServiceConfigFatal | AlertKind::FastFailLoop | AlertKind::JobFailed => {
-                "error"
-            }
+            // issue #47: config-fatal/fast-fail circuit breaker are escalation events; #137 job failure
+            // and the #199 RED memory watermark (breaker open + lease revocations) likewise
+            AlertKind::ServiceConfigFatal
+            | AlertKind::FastFailLoop
+            | AlertKind::JobFailed
+            | AlertKind::MemoryWatermarkRed => "error",
             AlertKind::ServiceBack | AlertKind::ServiceDrained | AlertKind::AutoRestart => "info",
             _ => "warn",
         }
@@ -207,6 +220,7 @@ impl Alerter {
                 | AlertKind::ServiceConfigFatal
                 | AlertKind::FastFailLoop
                 | AlertKind::JobFailed
+                | AlertKind::MemoryWatermarkRed
         );
         if is_escalation {
             tracing::error!(

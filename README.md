@@ -278,6 +278,38 @@ Every field is optional in the file — write only the keys you want to override
 
 Optional auth: set `FUSION_SV_TOKEN` env on daemon; CLI/clients pass `params.token`.
 
+Socket path override: `FUSION_SV_SOCKET` env wins over `socket_path` (issue #199) — applies to both the daemon bind and one-shot CLI clients.
+
+## Memory lease runtime (issue #199)
+
+Unified-memory mutual exclusion for Apple Silicon (protocol v1.0.0, source: `factory-research/docs/factory-archi.md`). Disabled by default; enable with:
+
+```toml
+[lease]
+enabled = true
+soft_pct = 20              # YELLOW: free memory below 20% denies NEW sandbox leases
+hard_pct = 12              # RED: breaker opens + all sandbox leases revoked
+heartbeat_interval_ms = 10000
+drain_timeout_ms = 15000
+factory_inference_mb = 65536   # FACTORY_MODE: inference role cap
+factory_sandbox_mb = 32768     # FACTORY_MODE: sandbox role cap (concurrent allowed)
+training_mb = 98304            # TRAINING_MODE: trainer exclusive cap
+budget_over_streak = 2         # metal > 105% of granted for N consecutive renews → revoke
+```
+
+LeaseManager state machine (GRANTED/EXPIRED/REVOKED) with a global monotonic fencing token per grant; holders verify the token before allocating large Metal blocks (zombie-allocation guard). Modes: `FACTORY_MODE` (inference + sandbox), `TRAINING_MODE` (trainer only — entering it revokes factory leases and returns `QUEUED_DRAINING` until they drain). TTL reaper + watermark monitor run in the daemon tick (macOS unified-memory sampler: free+inactive+purgeable via `host_statistics64`).
+
+UDS JSON-RPC face (same socket, JSON-RPC 2.0 per line):
+
+| Method | Params | Result |
+|---|---|---|
+| `lease.acquire` | `holder_id, role(trainer\|inference\|sandbox), requested_mode, memory_budget_mb, ttl_ms, priority` | `status GRANTED/QUEUED_DRAINING/DENIED` + `lease_id, fencing_token, granted_budget_mb, expires_at_ms, heartbeat_interval_ms` |
+| `lease.renew` | `lease_id, fencing_token, actual_rss_mb, actual_metal_mb` | `status RENEWED/REJECTED` (+`reason`, `expires_at_ms`) |
+| `lease.release` | `lease_id, fencing_token` | `{"status":"RELEASED"}` |
+| `lease.state` | — | mode/tier/breaker + all lease records |
+
+Fail-closed semantics: stale fencing token / unknown / expired lease → `REJECTED`; revocation is learned by holders via `lease.state` polling and the `LeaseRevoked` alert (webhook push when `alert_url` is configured); a holder that cannot reach the UDS socket must unload its weights and exit — no lease, no allocation. Watermark tiers: YELLOW denies new sandbox leases, RED opens the tier-keyed breaker (denies all grants) and revokes sandbox leases (lowest priority first). Budget enforcement: `actual_metal_mb` above 105% of the granted budget for `budget_over_streak` consecutive renews revokes the lease (`BUDGET_EXCEEDED`, P0 leak signal).
+
 ## Shell-ecosystem takeover (issue #29)
 
 Four shell module services are supervised with custom start commands + registration env (the 2026-10-24 incident: a host reboot silently killed them and the shell sidebar lost every product entry):

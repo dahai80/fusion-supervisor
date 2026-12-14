@@ -63,6 +63,10 @@ pub struct Config {
     pub prune_schedule_sec: u64,
     #[serde(default = "default_registry_path")]
     pub registry_path: PathBuf,
+    // issue #199: memory-lease runtime. Disabled by default — enabling turns on the
+    // lease.* RPC face + unified-memory watermark monitor in the daemon tick.
+    #[serde(default)]
+    pub lease: LeaseConfig,
     // issue #145: systemd-managed service table (service name → systemd unit).
     // On VPS deployments systemd is the lifecycle authority — supervisor start/stop/restart
     // drives the unit via systemctl instead of start.sh (start.sh pidfiles do not work for
@@ -369,6 +373,97 @@ pub fn append_path_entries(cur: &str, extra: &str) -> String {
     entries.join(":")
 }
 
+// issue #199: memory-lease runtime configuration. Defaults mirror the architecture doc
+// example for a 128GB unified-memory machine (factory: inference 64GB + sandbox 32GB;
+// training exclusive 96GB; hard reserve 25% is implicit in the watermark percentages).
+#[derive(Debug, Clone, Deserialize)]
+pub struct LeaseConfig {
+    // Off by default: no lease holders exist yet; flipping this on activates the lease.*
+    // RPC face + the watermark monitor in the daemon tick.
+    #[serde(default)]
+    pub enabled: bool,
+    // Yellow watermark: free unified memory below this percent denies NEW sandbox leases.
+    #[serde(default = "default_lease_soft_pct")]
+    pub soft_pct: u64,
+    // Red watermark: below this percent the breaker opens and all sandbox leases are revoked.
+    #[serde(default = "default_lease_hard_pct")]
+    pub hard_pct: u64,
+    #[serde(default = "default_lease_heartbeat_ms")]
+    pub heartbeat_interval_ms: u64,
+    #[serde(default = "default_lease_drain_ms")]
+    pub drain_timeout_ms: u64,
+    #[serde(default = "default_lease_factory_inference_mb")]
+    pub factory_inference_mb: u64,
+    #[serde(default = "default_lease_factory_sandbox_mb")]
+    pub factory_sandbox_mb: u64,
+    #[serde(default = "default_lease_training_mb")]
+    pub training_mb: u64,
+    // lease.renew reporting actual_metal_mb above 105% of granted for this many consecutive
+    // renews revokes the lease (budget enforcement, P0 leak signal).
+    #[serde(default = "default_lease_budget_streak")]
+    pub budget_over_streak: u32,
+}
+
+impl Default for LeaseConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            soft_pct: default_lease_soft_pct(),
+            hard_pct: default_lease_hard_pct(),
+            heartbeat_interval_ms: default_lease_heartbeat_ms(),
+            drain_timeout_ms: default_lease_drain_ms(),
+            factory_inference_mb: default_lease_factory_inference_mb(),
+            factory_sandbox_mb: default_lease_factory_sandbox_mb(),
+            training_mb: default_lease_training_mb(),
+            budget_over_streak: default_lease_budget_streak(),
+        }
+    }
+}
+
+fn default_lease_soft_pct() -> u64 {
+    20
+}
+
+fn default_lease_hard_pct() -> u64 {
+    12
+}
+
+fn default_lease_heartbeat_ms() -> u64 {
+    10000
+}
+
+fn default_lease_drain_ms() -> u64 {
+    15000
+}
+
+fn default_lease_factory_inference_mb() -> u64 {
+    65536
+}
+
+fn default_lease_factory_sandbox_mb() -> u64 {
+    32768
+}
+
+fn default_lease_training_mb() -> u64 {
+    98304
+}
+
+fn default_lease_budget_streak() -> u32 {
+    2
+}
+
+// issue #199: FUSION_SV_SOCKET env override for the daemon socket path (non-empty wins
+// over config; lets lease holders and multi-instance tests point at a different socket
+// without editing config.toml).
+fn apply_socket_env_override(cfg: &mut Config) {
+    if let Ok(p) = std::env::var("FUSION_SV_SOCKET")
+        && !p.trim().is_empty()
+    {
+        tracing::info!(socket = %p, "FUSION_SV_SOCKET overrides socket_path");
+        cfg.socket_path = p;
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -396,6 +491,7 @@ impl Default for Config {
             log_rotate_keep: default_log_rotate_keep(),
             log_rotate_paths: default_log_rotate_paths(),
             registry_path: PathBuf::from("architecture/port-registry.yaml"),
+            lease: LeaseConfig::default(),
             systemd_units: HashMap::new(),
             compose: ComposeConfig::default(),
             metrics_addr: default_metrics_addr(),
@@ -477,6 +573,8 @@ impl Config {
             cfg.registry_path = expand_tilde(&cfg.registry_path);
             cfg.compose = ComposeConfig::default();
             cfg.compose.env_file = resolve_env_file(&cfg.compose.env_file);
+            // issue #199: env override applies on the defaults fallback path too.
+            apply_socket_env_override(&mut cfg);
             return Ok(cfg);
         }
         let text = std::fs::read_to_string(&expanded)?;
@@ -538,6 +636,10 @@ impl Config {
                 "systemd unit {unit:?} for {svc} has invalid characters (allowed: alnum - . _ @)"
             );
         }
+        // issue #199: FUSION_SV_SOCKET overrides socket_path for both the daemon bind and the
+        // one-shot CLI client (single resolution point — every path through load() lands here
+        // via the helpers below).
+        apply_socket_env_override(&mut cfg);
         Ok(cfg)
     }
 }
