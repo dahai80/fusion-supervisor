@@ -46,6 +46,11 @@ pub enum Method {
     Boot,
     BootPin,
     BootGroup,
+    // issue #199: memory-lease face (LeaseManager in src/lease.rs)
+    LeaseAcquire,
+    LeaseRenew,
+    LeaseRelease,
+    LeaseState,
 }
 
 pub fn parse_method(s: &str) -> Option<Method> {
@@ -64,6 +69,10 @@ pub fn parse_method(s: &str) -> Option<Method> {
         "boot" => Some(Method::Boot),
         "boot.pin" => Some(Method::BootPin),
         "boot.group" => Some(Method::BootGroup),
+        "lease.acquire" => Some(Method::LeaseAcquire),
+        "lease.renew" => Some(Method::LeaseRenew),
+        "lease.release" => Some(Method::LeaseRelease),
+        "lease.state" => Some(Method::LeaseState),
         _ => None,
     }
 }
@@ -107,6 +116,24 @@ mod tests {
             parse_method("BOOT.GROUP"),
             Some(Method::BootGroup)
         ));
+        // issue #199: lease face parsing
+        assert!(matches!(
+            parse_method("lease.acquire"),
+            Some(Method::LeaseAcquire)
+        ));
+        assert!(matches!(
+            parse_method("LEASE.RENEW"),
+            Some(Method::LeaseRenew)
+        ));
+        assert!(matches!(
+            parse_method("lease.release"),
+            Some(Method::LeaseRelease)
+        ));
+        assert!(matches!(
+            parse_method("lease.state"),
+            Some(Method::LeaseState)
+        ));
+        assert!(parse_method("lease.nope").is_none());
     }
 
     #[test]

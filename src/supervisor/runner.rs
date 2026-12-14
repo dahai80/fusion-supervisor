@@ -1853,13 +1853,15 @@ mod tests {
         // compound command guards against bash's exec optimization dropping argv
         let mut child = std::process::Command::new("bash")
             .arg("-c")
-            .arg("sleep 3; true")
+            .arg("sleep 10; true")
             .arg("./start.sh")
             .current_dir(&repo)
             .spawn()
             .unwrap();
         let mut seen = false;
-        for _ in 0..60 {
+        // 10s child lifetime vs 5s poll window: pgrep/lsof subprocess latency under
+        // parallel-suite load used to outlive the old 3s/3s pairing (flaky detection)
+        for _ in 0..100 {
             if start_sh_process_alive("fake-repo") {
                 seen = true;
                 break;

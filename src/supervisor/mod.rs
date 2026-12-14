@@ -142,6 +142,9 @@ pub struct SupervisorCore {
     // issue #183: proactive postgres rescue hook (part A). None = disabled (tests, log-only);
     // production new() wires real_pg_ensure (brew services start + port wait).
     pg_rescue: Option<ArcPgEnsureFn>,
+    // issue #199: memory-lease runtime (LeaseManager). Enabled only via cfg.lease.enabled;
+    // production new() wires the unified-memory sampler, test constructors leave it None.
+    pub lease: crate::lease::LeaseManager,
 }
 
 impl SupervisorCore {
@@ -221,6 +224,16 @@ impl SupervisorCore {
         let last_backup_ts = store.get_meta("last_backup_ts").unwrap_or(0);
         // issue #137: restore job cursors — reload does not re-fire all jobs
         let job_last = load_job_last(&store, &cfg.jobs);
+        // issue #199: production lease manager with the real unified-memory sampler
+        // (built before the struct literal — `cfg` is moved into Self below)
+        let lease = {
+            let mut lm = crate::lease::LeaseManager::new(cfg.lease.clone());
+            if cfg.lease.enabled {
+                lm = lm.with_sampler(Arc::new(crate::lease::macos_memory_sample));
+                tracing::info!("lease runtime enabled (watermark monitor active)");
+            }
+            lm
+        };
         Ok(Self {
             runners,
             store,
@@ -243,6 +256,7 @@ impl SupervisorCore {
             compose_ps_fail_latched: false,
             // issue #183: production wires the real rescue (brew services + port wait)
             pg_rescue: Some(Arc::new(real_pg_ensure)),
+            lease,
         })
     }
 
@@ -311,6 +325,8 @@ impl SupervisorCore {
         let last_backup_ts = store.get_meta("last_backup_ts").unwrap_or(0);
         // issue #137: restore job cursors (same as the prod constructor, behavior identical)
         let job_last = load_job_last(&store, &cfg.jobs);
+        // issue #199: test lease manager — no sampler (deterministic watermark ticks no-op)
+        let lease = crate::lease::LeaseManager::new(cfg.lease.clone());
         Self {
             runners,
             store,
@@ -334,6 +350,7 @@ impl SupervisorCore {
             // issue #183: tests keep the rescue disabled (no real brew/socket side effects);
             // a test that needs it overrides the field directly
             pg_rescue: None,
+            lease,
         }
     }
 
@@ -1908,6 +1925,82 @@ impl SupervisorCore {
         }
         fired
     }
+
+    // issue #199: lease-runtime tick — TTL reaper + watermark monitor + breaker, called from
+    // the daemon tick round (now_ms = unix seconds × 1000). No-op unless lease.enabled.
+    // All lease actions surface as alerts (event table persistence rides the alert sink).
+    pub async fn check_leases(&mut self, now_ms: u64) {
+        if !self.cfg.lease.enabled {
+            return;
+        }
+        // TTL reaper: expired leases + purge of drained revokes
+        for r in self.lease.reap(now_ms) {
+            let detail = format!(
+                "lease {} revoked ({}) drain {}ms",
+                r.lease_id,
+                r.reason.label(),
+                r.drain_timeout_ms
+            );
+            let _ = self
+                .alerter
+                .alert(crate::alert::Alert {
+                    service: "lease".into(),
+                    kind: crate::alert::AlertKind::LeaseRevoked,
+                    detail,
+                    ts: now_ms / 1000,
+                })
+                .await;
+        }
+        // watermark monitor: tier transitions + breaker + RED sandbox revocations
+        let tick = self.lease.tick_watermark(now_ms);
+        if !tick.sampled {
+            return;
+        }
+        if tick.tier_changed {
+            let tier = tick.tier.unwrap_or(crate::lease::MemoryTier::Normal);
+            let (kind, sev_label) = match tier {
+                crate::lease::MemoryTier::Red => {
+                    (crate::alert::AlertKind::MemoryWatermarkRed, "RED")
+                }
+                crate::lease::MemoryTier::Yellow => {
+                    (crate::alert::AlertKind::MemoryWatermarkYellow, "YELLOW")
+                }
+                crate::lease::MemoryTier::Normal => {
+                    (crate::alert::AlertKind::MemoryWatermarkYellow, "NORMAL")
+                }
+            };
+            let detail = format!(
+                "memory watermark tier {} (recovered from breach)",
+                sev_label
+            );
+            let _ = self
+                .alerter
+                .alert(crate::alert::Alert {
+                    service: "lease".into(),
+                    kind,
+                    detail,
+                    ts: now_ms / 1000,
+                })
+                .await;
+        }
+        for r in tick.revokes {
+            let detail = format!(
+                "lease {} revoked ({}) drain {}ms",
+                r.lease_id,
+                r.reason.label(),
+                r.drain_timeout_ms
+            );
+            let _ = self
+                .alerter
+                .alert(crate::alert::Alert {
+                    service: "lease".into(),
+                    kind: crate::alert::AlertKind::LeaseRevoked,
+                    detail,
+                    ts: now_ms / 1000,
+                })
+                .await;
+        }
+    }
 }
 
 // issue #137: job cursors restored from meta (config present but meta missing → 0, due on first start).
@@ -2661,6 +2754,10 @@ mod tests {
     // issue #47: exec_bash_script failure messages carry the exit code + stderr tail (root cause fed back to alerts/events)
     #[test]
     fn test_exec_bash_script_captures_exit_code_and_tail() {
+        // HOME-derived log path (start_map::log_path) — must serialize with tests that
+        // mutate HOME (test_issue111 HomeGuard) or the exec writes under one HOME and the
+        // read-back resolves another (observed as an empty tail / empty log flake).
+        let _env_lock = crate::env_map::tests::env_lock();
         let dir = tempfile::tempdir().unwrap();
         let sh = dir.path().join("fail.sh");
         std::fs::write(
