@@ -229,8 +229,16 @@ impl SupervisorCore {
         let lease = {
             let mut lm = crate::lease::LeaseManager::new(cfg.lease.clone());
             if cfg.lease.enabled {
-                lm = lm.with_sampler(Arc::new(crate::lease::macos_memory_sample));
-                tracing::info!("lease runtime enabled (watermark monitor active)");
+                // sampler exists only on macOS (windows-check compiles without it);
+                // non-macOS lease runtime still serves acquire/renew/release without
+                // the watermark monitor
+                #[cfg(target_os = "macos")]
+                {
+                    lm = lm.with_sampler(Arc::new(crate::lease::macos_memory_sample));
+                    tracing::info!("lease runtime enabled (watermark monitor active)");
+                }
+                #[cfg(not(target_os = "macos"))]
+                tracing::info!("lease runtime enabled (no memory sampler on this platform)");
             }
             lm
         };
