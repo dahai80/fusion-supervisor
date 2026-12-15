@@ -202,8 +202,23 @@ async fn accepted_and_rejected_frame_sequence_is_observable() {
         "invalid event: {response}"
     );
     let mut chunk = [0u8; 4096];
-    let result = tokio::time::timeout(Duration::from_millis(200), stream.read(&mut chunk)).await;
-    assert!(result.is_err(), "rejected event emitted another frame");
+    let consumed = text.find("event: eval.verdict").expect("valid frame event");
+    text = text[consumed + "event: eval.verdict".len()..].to_string();
+    let result = tokio::time::timeout(Duration::from_millis(200), async {
+        while !text.contains("event: ") {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            text.push_str(&String::from_utf8_lossy(&chunk[..n]));
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+    assert!(
+        result.is_err(),
+        "rejected event emitted a second SSE frame: {text}"
+    );
 }
 
 #[tokio::test]
