@@ -168,6 +168,8 @@ pub fn restart_cmd_for(name: &str) -> &'static str {
     if name == "fusion-store"
         // issue #89: fusion-design start.sh only has start|stop|status|log, no restart
         || name == "fusion-design"
+        // issue #216: fusion-event start.sh only has start|stop|status|log|doctor|install|uninstall, no restart
+        || name == "fusion-event"
         || crate::start_map::start_spec_for(name).is_some()
     {
         "stop+start"
@@ -207,7 +209,7 @@ mod tests {
         let s = probe_spec_for("fusion-event", 0);
         assert!(matches!(s.kind, ProbeKind::Uds));
         assert_eq!(s.socket.as_deref(), Some("/tmp/fusion-event.sock"));
-        assert_eq!(restart_cmd_for("fusion-event"), "restart");
+        assert_eq!(restart_cmd_for("fusion-event"), "stop+start");
     }
 
     #[test]
