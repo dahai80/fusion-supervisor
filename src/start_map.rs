@@ -111,6 +111,19 @@ pub fn start_spec_for(name: &str) -> Option<StartSpec> {
             env: Vec::new(),
             env_file: Some(".env".into()),
         }),
+        "fusion-eval" => Some(StartSpec::Daemon {
+            bin: "fusion-eval".into(),
+            args: vec![
+                "serve-api".into(),
+                "--host".into(),
+                "127.0.0.1".into(),
+                "--port".into(),
+                "11484".into(),
+            ],
+            cwd: None,
+            env: Vec::new(),
+            env_file: Some(".env".into()),
+        }),
         "fusion-plugins-ecosystem-console" => {
             Some(daemon("fusion-plugin-console", &["--port", "8795"]))
         }
@@ -561,6 +574,38 @@ mod tests {
                 assert!(args.contains(&"11461".to_string()));
             }
             _ => panic!("cowork-web should be a Daemon spec"),
+        }
+    }
+
+    #[test]
+    fn test_issue98_fusion_eval_daemon_spec() {
+        let spec = start_spec_for("fusion-eval").unwrap();
+        match spec {
+            StartSpec::Daemon {
+                bin,
+                args,
+                env,
+                env_file,
+                ..
+            } => {
+                assert_eq!(bin, "fusion-eval");
+                assert_eq!(
+                    args,
+                    vec![
+                        "serve-api".to_string(),
+                        "--host".to_string(),
+                        "127.0.0.1".to_string(),
+                        "--port".to_string(),
+                        "11484".to_string(),
+                    ]
+                );
+                assert!(
+                    env.is_empty(),
+                    "credentials must not be embedded in the spec"
+                );
+                assert_eq!(env_file.as_deref(), Some(".env"));
+            }
+            _ => panic!("fusion-eval should be a Daemon spec"),
         }
     }
 

@@ -64,6 +64,7 @@ fn build_table() -> HashMap<&'static str, ProbeSpec> {
     m.insert("fusion-speech", ProbeSpec::http(11465, "/health"));
     // issue #29: shell-ecosystem module services (/health verified live for each)
     m.insert("fusion-cowork-web", ProbeSpec::http(11461, "/health"));
+    m.insert("fusion-eval", ProbeSpec::http(11484, "/health"));
     m.insert("fusion-trainer-bridge", ProbeSpec::http(8790, "/health"));
     m.insert(
         "fusion-plugins-ecosystem-console",
@@ -248,6 +249,15 @@ mod tests {
         assert_eq!(s.port, 11481);
         // start_map override services have no restart semantics
         assert_eq!(restart_cmd_for("fusion-site"), "stop+start");
+    }
+
+    #[test]
+    fn test_issue98_fusion_eval_probe() {
+        let s = probe_spec_for("fusion-eval", 11484);
+        assert!(matches!(s.kind, ProbeKind::Http));
+        assert_eq!(s.path.as_deref(), Some("/health"));
+        assert_eq!(s.port, 11484);
+        assert_eq!(restart_cmd_for("fusion-eval"), "stop+start");
     }
 
     #[test]
