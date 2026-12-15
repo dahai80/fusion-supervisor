@@ -263,6 +263,11 @@ impl LeaseManager {
         self.leases.len()
     }
 
+    // issue #202: holder lookup for event attribution before a release removes the record
+    pub fn holder_of(&self, lease_id: &str) -> Option<String> {
+        self.leases.get(lease_id).map(|l| l.holder_id.clone())
+    }
+
     fn next_lease_id(&mut self, now_ms: u64) -> String {
         self.seq += 1;
         format!("ls_{:06x}{:012x}", self.seq, now_ms % 0xffff_ffff_ffff)
@@ -520,6 +525,31 @@ impl LeaseManager {
         Ok(())
     }
 
+    // issue #202: operator force-revoke. Marks the lease REVOKED with the configured drain
+    // window (same semantics as mode-switch revokes) — budget is released immediately, the
+    // holder observes REVOKED via lease.state, and the record is purged by reap() once the
+    // window passes. No new wire reason value: the v1 RevokeReason enum stays untouched.
+    pub fn operator_revoke(&mut self, lease_id: &str, now_ms: u64) -> anyhow::Result<LeaseRecord> {
+        let deadline = now_ms + self.drain_ms();
+        let rec = self
+            .leases
+            .get_mut(lease_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown lease {lease_id}"))?;
+        if rec.state == LeaseState::Revoked {
+            anyhow::bail!("lease {lease_id} already revoked");
+        }
+        tracing::warn!(
+            lease_id = %rec.lease_id,
+            holder = %rec.holder_id,
+            "lease revoked by operator"
+        );
+        rec.state = LeaseState::Revoked;
+        rec.revoke_deadline_ms = deadline;
+        let snapshot = rec.clone();
+        self.maybe_restore_factory();
+        Ok(snapshot)
+    }
+
     fn revoke_record(&mut self, lease_id: &str, reason: RevokeReason, now_ms: u64) {
         let deadline = now_ms + self.drain_ms();
         if let Some(rec) = self.leases.get_mut(lease_id) {
@@ -746,6 +776,51 @@ mod tests {
             fencing_token: token,
             actual_rss_mb: metal,
             actual_metal_mb: metal,
+        }
+    }
+
+    #[test]
+    fn test_issue202_operator_revoke() {
+        let mut m = mgr();
+        let g = m.acquire(
+            acquire_params("nightly", LeaseRole::Trainer, LeaseMode::TrainingMode, 8192),
+            1000,
+        );
+        assert_eq!(g.status, GrantStatus::Granted);
+        let lease_id = g.lease_id.clone().unwrap();
+        // unknown lease errors
+        assert!(m.operator_revoke("ls_nope", 2000).is_err());
+        // revoke marks REVOKED with drain window, budget freed, FACTORY restored
+        let snap = m.operator_revoke(&lease_id, 2000).unwrap();
+        assert_eq!(snap.state, LeaseState::Revoked);
+        assert_eq!(m.mode(), LeaseMode::FactoryMode);
+        assert_eq!(m.role_budget_held(LeaseRole::Trainer), 0);
+        assert!(m.has_pending_drain(), "drain window pending");
+        // double revoke errors
+        assert!(m.operator_revoke(&lease_id, 3000).is_err());
+        // record purged by reap after the drain window
+        let drained = m.reap(2000 + m.cfg.drain_timeout_ms + 1);
+        assert!(drained.is_empty());
+        assert!(m.holder_of(&lease_id).is_none());
+        // drain window gone: factory acquire grants again
+        let g2 = m.acquire(
+            acquire_params("infer", LeaseRole::Inference, LeaseMode::FactoryMode, 4096),
+            3000,
+        );
+        assert_eq!(g2.status, GrantStatus::Granted);
+    }
+
+    #[test]
+    fn test_issue201_lease_id_matches_v1_schema_pattern() {
+        let mut m = mgr();
+        let now = 1_765_713_600_000;
+        for seq in 1..4 {
+            let id = m.next_lease_id(now + seq);
+            let body = id.strip_prefix("ls_").expect("ls_ prefix");
+            assert!(
+                !body.is_empty() && body.chars().all(|c| c.is_ascii_alphanumeric()),
+                "lease_id {id} violates ^ls_[A-Za-z0-9]+$"
+            );
         }
     }
 

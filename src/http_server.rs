@@ -392,7 +392,10 @@ async fn route(
         }
         // Orchestration ops (POST) and logs (GET): reuse UDS dispatch, same token semantics.
         (m, p) if p.starts_with("/api/v1/") => {
-            let method = p.trim_start_matches("/api/v1/");
+            // issue #202: slashed sub-paths map to dotted RPC methods
+            // (POST /api/v1/lease/acquire → lease.acquire) so the lease face is
+            // reachable over HTTP for fusion-core MemoryLeaseClient reuse.
+            let method = p.trim_start_matches("/api/v1/").replace('/', ".");
             let is_get_rpc = m == "GET" && (method == "logs" || method == "status");
             if !(m == "POST" || is_get_rpc) {
                 return http_text("404 Not Found", "text/plain", "");
@@ -438,7 +441,7 @@ async fn route(
                     json!(format!("http {} {} from {}", m, p, caller_identity(peer)));
             }
             let resp =
-                crate::rpc::server::dispatch_http(method, params, core, token, shutdown_tx).await;
+                crate::rpc::server::dispatch_http(&method, params, core, token, shutdown_tx).await;
             let status = if resp.error.is_some() {
                 "500 Internal Server Error"
             } else {

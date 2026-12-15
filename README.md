@@ -307,8 +307,34 @@ UDS JSON-RPC face (same socket, JSON-RPC 2.0 per line):
 | `lease.renew` | `lease_id, fencing_token, actual_rss_mb, actual_metal_mb` | `status RENEWED/REJECTED` (+`reason`, `expires_at_ms`) |
 | `lease.release` | `lease_id, fencing_token` | `{"status":"RELEASED"}` |
 | `lease.state` | — | mode/tier/breaker + all lease records |
+| `lease.revoke` | `lease_id` | `{"status":"REVOKED", lease_id, holder_id}` — operator force-revoke (issue #202) |
+
+CLI control plane (issue #202) — same socket, human-facing:
+
+```bash
+fusion-sv lease acquire <holder> --gb 8 --ttl 600000 [--role trainer] [--mode TRAINING_MODE] [--priority 10]
+fusion-sv lease list          # mode/tier/breaker + all lease records
+fusion-sv lease revoke <lease_id>   # force-revoke; drain window applies, holder sees REVOKED via lease.state
+```
+
+HTTP mirror (issue #202, for fusion-core `MemoryLeaseClient` reuse): `POST /api/v1/lease/{acquire,renew,release,revoke,state}` map to the same dispatch (token rules identical to other mutations). Lease lifecycle transitions (grant/release/operator-revoke) are recorded as `kind=Lease` rows in the history.db event table (issue #202 persistence).
 
 Fail-closed semantics: stale fencing token / unknown / expired lease → `REJECTED`; revocation is learned by holders via `lease.state` polling and the `LeaseRevoked` alert (webhook push when `alert_url` is configured); a holder that cannot reach the UDS socket must unload its weights and exit — no lease, no allocation. Watermark tiers: YELLOW denies new sandbox leases, RED opens the tier-keyed breaker (denies all grants) and revokes sandbox leases (lowest priority first). Budget enforcement: `actual_metal_mb` above 105% of the granted budget for `budget_over_streak` consecutive renews revokes the lease (`BUDGET_EXCEEDED`, P0 leak signal).
+
+## Deploy_id drift probe (issue #200)
+
+Stale-build detection per supervised service (office-api 2026-12-14 incident: both prod instances served an old build and nothing noticed because `/healthz` version never changes). Services that stamp `deploy_id` (short SHA or the literal `dev`) on their health endpoint can be pinned:
+
+```toml
+[deploy_drift]
+enabled = true
+
+[deploy_drift.services.fusion-office-api]
+expected = "abc1234"             # literal, or:
+# stamp_file = "/opt/fusion-sv/office-api.deploy"   # file updated at deploy time
+```
+
+Exactly one of `expected` / `stamp_file` per service (validated fail-closed — bad config refuses daemon start, same semantics as jobs). The daemon tick fetches each configured service's health endpoint (the probe_map HTTP path + port, `no_proxy`, 2s cap — fetches run outside the core lock, same discipline as pending execs) and compares the `deploy_id` JSON field. Drift fires a `DeployIdDrift` alert + history.db event once per episode (edge-latched until the observed id matches again, recovery logs `DeployIdMatch`); fetch failure or a missing `deploy_id` field is skip-silent (reachability is the health probe's job). Services whose probe spec is not HTTP (TCP/UDS/PidFile) are skipped with a debug line.
 
 ## Shell-ecosystem takeover (issue #29)
 

@@ -256,6 +256,37 @@ every_sec = 3600
 
 可选认证：在 daemon 侧设置 `FUSION_SV_TOKEN` 环境变量；CLI/客户端传 `params.token`。
 
+## 内存租约运行时（issue #199/#202）
+
+Apple Silicon 统一内存互斥（协议 v1.0.0，源自 `factory-research/docs/factory-archi.md`）。默认关闭，`[lease] enabled = true` 开启。状态机 GRANTED/EXPIRED/REVOKED + 全局单调 fencing token；模式 FACTORY_MODE（inference+sandbox）/ TRAINING_MODE（trainer 独占，进入时回收 factory 租约并返回 QUEUED_DRAINING）。YELLOW 水位拒绝新 sandbox 租约，RED 开断路器并回收 sandbox（低优先级先回收）；预算执法：连续 N 次续约 actual_metal_mb 超授予 105% → BUDGET_EXCEEDED 回收。
+
+UDS JSON-RPC（同一 socket）：`lease.acquire / lease.renew / lease.release / lease.state / lease.revoke`（operator 强制回收，#202）。
+
+CLI 控制面（#202）：
+
+```bash
+fusion-sv lease acquire <holder> --gb 8 --ttl 600000 [--role trainer] [--mode TRAINING_MODE] [--priority 10]
+fusion-sv lease list
+fusion-sv lease revoke <lease_id>
+```
+
+HTTP 镜像（#202，供 fusion-core MemoryLeaseClient 复用）：`POST /api/v1/lease/{acquire,renew,release,revoke,state}`，token 语义与其他变更操作一致。租约生命周期（授予/释放/强制回收）以 `kind=Lease` 落 history.db 事件表。
+
+## deploy_id 漂移探针（issue #200）
+
+陈旧构建检测（office-api 2026-12-14 事故：两台生产实例都在跑旧构建，`/healthz` 版本号永不变更导致无人发现）。对在健康端点打 `deploy_id`（短 SHA 或字面 `dev`）的服务，按服务钉住期望值：
+
+```toml
+[deploy_drift]
+enabled = true
+
+[deploy_drift.services.fusion-office-api]
+expected = "abc1234"             # 字面值，或：
+# stamp_file = "/opt/fusion-sv/office-api.deploy"   # 部署时更新的戳文件
+```
+
+每服务 `expected` / `stamp_file` 恰好一个（fail-closed 校验，坏配置拒绝 daemon 启动）。daemon tick 拉取各服务健康端点（probe_map 的 HTTP 路径 + 端口，`no_proxy`，2s 上限；拉取在核心锁外，与 pending execs 同纪律），比对 `deploy_id` JSON 字段。漂移触发 `DeployIdDrift` 告警 + 事件（每 episode 边沿一次，恢复匹配后清锁并记 `DeployIdMatch`）；拉取失败或缺字段静默跳过（可达性归健康探针管）。探针规格非 HTTP（TCP/UDS/PidFile）的服务跳过。
+
 ## Shell 生态接管（issue #29）
 
 四个 shell 模块服务以自定义启动命令 + 注册 env 受监督（2026-10-24 事故：主机重启静默杀掉它们，shell 侧边栏丢失全部产品入口）：

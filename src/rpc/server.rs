@@ -557,7 +557,23 @@ async fn dispatch(
                 };
             let now_ms = now_ms_u64();
             let mut c = core.lock().await;
-            let grant = c.lease.acquire(p, now_ms);
+            let grant = c.lease.acquire(p.clone(), now_ms);
+            if grant.status == crate::lease::GrantStatus::Granted
+                && let Some(ref g) = grant.lease_id
+            {
+                record_lease_event(
+                    &c,
+                    &p.holder_id,
+                    &format!(
+                        "lease {} granted {}MB ttl {}ms",
+                        g,
+                        grant.granted_budget_mb.unwrap_or(0),
+                        p.ttl_ms
+                    ),
+                    now_ms / 1000,
+                    "info",
+                );
+            }
             make_result(
                 serde_json::to_value(grant).unwrap_or_else(|_| json!({})),
                 req.id,
@@ -599,8 +615,18 @@ async fn dispatch(
                 };
             let now_ms = now_ms_u64();
             let mut c = core.lock().await;
-            match c.lease.release(p, now_ms) {
-                Ok(()) => make_result(json!({"status": "RELEASED"}), req.id),
+            let holder = c.lease.holder_of(&p.lease_id);
+            match c.lease.release(p.clone(), now_ms) {
+                Ok(()) => {
+                    record_lease_event(
+                        &c,
+                        holder.as_deref().unwrap_or("unknown"),
+                        &format!("lease {} released", p.lease_id),
+                        now_ms / 1000,
+                        "info",
+                    );
+                    make_result(json!({"status": "RELEASED"}), req.id)
+                }
                 Err(e) => make_error(-32000, &e.to_string(), req.id),
             }
         }
@@ -616,6 +642,44 @@ async fn dispatch(
             let now_ms = now_ms_u64();
             make_result(c.lease.state_json(now_ms), req.id)
         }
+        // issue #202: operator force-revoke (drain window applies, holder sees REVOKED via
+        // lease.state). The v1 RevokeReason enum stays untouched — no new wire value.
+        Some(Method::LeaseRevoke) => {
+            if !core.lock().await.cfg.lease.enabled {
+                return make_error(
+                    -32000,
+                    "lease runtime disabled (set [lease] enabled = true)",
+                    req.id,
+                );
+            }
+            let lease_id = req
+                .params
+                .get("lease_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if lease_id.is_empty() {
+                return make_error(-32602, "invalid params: lease_id required", req.id);
+            }
+            let now_ms = now_ms_u64();
+            let mut c = core.lock().await;
+            match c.lease.operator_revoke(&lease_id, now_ms) {
+                Ok(rec) => {
+                    record_lease_event(
+                        &c,
+                        &rec.holder_id,
+                        &format!("lease {} revoked by operator", rec.lease_id),
+                        now_ms / 1000,
+                        "warn",
+                    );
+                    make_result(
+                        json!({"status": "REVOKED", "lease_id": rec.lease_id, "holder_id": rec.holder_id}),
+                        req.id,
+                    )
+                }
+                Err(e) => make_error(-32000, &e.to_string(), req.id),
+            }
+        }
     }
 }
 
@@ -625,6 +689,24 @@ fn now_ms_u64() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+// issue #202: lease lifecycle persistence — grant/release/revoke transitions land in the
+// existing history.db event table (kind=Lease, service=holder_id). Failures log only, they
+// must never fail the RPC itself.
+fn record_lease_event(
+    core: &SupervisorCore,
+    holder_id: &str,
+    detail: &str,
+    ts: u64,
+    severity: &str,
+) {
+    if let Err(e) = core
+        .store
+        .record_event(holder_id, "Lease", detail, ts, "native", severity)
+    {
+        tracing::warn!(err = %e, "lease event write fail");
+    }
 }
 
 // issue #25: the HTTP face reuses the UDS dispatch — same token semantics, same orchestration logic,
