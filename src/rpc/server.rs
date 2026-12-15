@@ -558,6 +558,46 @@ async fn dispatch(
             let now_ms = now_ms_u64();
             let mut c = core.lock().await;
             let grant = c.lease.acquire(p.clone(), now_ms);
+            // issue #204: every acquire outcome is a lifecycle transition the dashboard
+            // consumes — GRANTED (record snapshot), QUEUED_DRAINING / DENIED (no lease
+            // exists yet; payload built from the request).
+            match grant.status {
+                crate::lease::GrantStatus::Granted => {
+                    if let Some(ref g) = grant.lease_id
+                        && let Some(rec) = c.lease.record_of(g)
+                    {
+                        c.dash_lease_frame(&rec);
+                    }
+                }
+                crate::lease::GrantStatus::QueuedDraining => {
+                    c.dash.publish(
+                        "lease.state",
+                        crate::dashboard::DashHub::lease_state_payload(
+                            "",
+                            &p.holder_id,
+                            p.role.label(),
+                            "QUEUED_DRAINING",
+                            p.memory_budget_mb,
+                            c.lease.tier().label(),
+                            0,
+                        ),
+                    );
+                }
+                crate::lease::GrantStatus::Denied => {
+                    c.dash.publish(
+                        "lease.state",
+                        crate::dashboard::DashHub::lease_state_payload(
+                            "",
+                            &p.holder_id,
+                            p.role.label(),
+                            "DENIED",
+                            p.memory_budget_mb,
+                            c.lease.tier().label(),
+                            0,
+                        ),
+                    );
+                }
+            }
             if grant.status == crate::lease::GrantStatus::Granted
                 && let Some(ref g) = grant.lease_id
             {
@@ -593,8 +633,15 @@ async fn dispatch(
                 Err(e) => return make_error(-32602, &format!("invalid params: {e}"), req.id),
             };
             let now_ms = now_ms_u64();
+            let lease_id = p.lease_id.clone();
             let mut c = core.lock().await;
             let res = c.lease.renew(p, now_ms);
+            // issue #204: a successful renew extends the lease — push the refreshed state
+            if res.status == crate::lease::RenewStatus::Renewed
+                && let Some(rec) = c.lease.record_of(&lease_id)
+            {
+                c.dash_lease_frame(&rec);
+            }
             make_result(
                 serde_json::to_value(res).unwrap_or_else(|_| json!({})),
                 req.id,
@@ -665,6 +712,7 @@ async fn dispatch(
             let mut c = core.lock().await;
             match c.lease.operator_revoke(&lease_id, now_ms) {
                 Ok(rec) => {
+                    c.dash_lease_frame(&rec);
                     record_lease_event(
                         &c,
                         &rec.holder_id,

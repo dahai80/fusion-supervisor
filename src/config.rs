@@ -755,6 +755,28 @@ mod tests {
         }
     }
 
+    // issue #206 acceptance: FUSION_SV_SOCKET=/tmp/other.sock changes the bind path
+    // (parallel test sessions / per-user isolation without editing config.toml)
+    #[test]
+    fn test_issue206_socket_env_override() {
+        let _g = EnvGuard::set("FUSION_SV_SOCKET", "/tmp/fusion-sv-other.sock");
+        let cfg = Config::load().unwrap();
+        assert_eq!(cfg.socket_path, "/tmp/fusion-sv-other.sock");
+    }
+
+    // same override must hold when a real config file exists (both load branches pass
+    // through apply_socket_env_override — issue #199 shipped the wiring, #206 pins it)
+    #[test]
+    fn test_issue206_socket_env_override_with_config_file() {
+        let tmp = std::env::temp_dir().join("fusion-sv-socket-override-cfg.toml");
+        std::fs::write(&tmp, "[lease]\nenabled = false\n").unwrap();
+        let _g = EnvGuard::set("FUSION_SV_CONFIG", tmp.to_str().unwrap());
+        let _g2 = EnvGuard::set("FUSION_SV_SOCKET", "/tmp/fusion-sv-cfg-test.sock");
+        let cfg = Config::load().unwrap();
+        assert_eq!(cfg.socket_path, "/tmp/fusion-sv-cfg-test.sock");
+        let _ = std::fs::remove_file(&tmp);
+    }
+
     // I1: in the no-config-file branch, load() should expand ~ in db_path to $HOME,
     // never leaving a literal "~" directory. Regression: load used to return Default with "~/.fusion-sv/history.db".
     #[test]

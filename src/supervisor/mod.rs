@@ -148,6 +148,9 @@ pub struct SupervisorCore {
     // issue #200: per-service deploy_id drift alert latch (svc → latched). One alert per
     // drift episode; cleared when the observed id matches the expected value again.
     drift_latched: std::collections::HashMap<String, bool>,
+    // issue #204/#206: DashboardEventV1 broadcast hub — lease lifecycle transitions are
+    // published here and streamed by GET /admin/api/stream/dashboard (http_server).
+    pub dash: crate::dashboard::DashHub,
 }
 
 impl SupervisorCore {
@@ -269,6 +272,7 @@ impl SupervisorCore {
             pg_rescue: Some(Arc::new(real_pg_ensure)),
             lease,
             drift_latched: std::collections::HashMap::new(),
+            dash: crate::dashboard::DashHub::new(),
         })
     }
 
@@ -364,6 +368,7 @@ impl SupervisorCore {
             pg_rescue: None,
             lease,
             drift_latched: std::collections::HashMap::new(),
+            dash: crate::dashboard::DashHub::new(),
         }
     }
 
@@ -1939,6 +1944,24 @@ impl SupervisorCore {
         fired
     }
 
+    // issue #204: publish a lease.state DashboardEventV1 frame for a record snapshot.
+    // Tier comes from the manager's current watermark tier (already advanced when called
+    // from check_leases after tick_watermark).
+    pub fn dash_lease_frame(&self, rec: &crate::lease::LeaseRecord) {
+        self.dash.publish(
+            "lease.state",
+            crate::dashboard::DashHub::lease_state_payload(
+                &rec.lease_id,
+                &rec.holder_id,
+                rec.role.label(),
+                rec.state.label(),
+                rec.granted_budget_mb,
+                self.lease.tier().label(),
+                rec.expires_at_ms,
+            ),
+        );
+    }
+
     // issue #199: lease-runtime tick — TTL reaper + watermark monitor + breaker, called from
     // the daemon tick round (now_ms = unix seconds × 1000). No-op unless lease.enabled.
     // All lease actions surface as alerts (event table persistence rides the alert sink).
@@ -1963,6 +1986,10 @@ impl SupervisorCore {
                     ts: now_ms / 1000,
                 })
                 .await;
+            // issue #204: TTL expiry is a lifecycle transition — push EXPIRED frame
+            if let Some(rec) = self.lease.record_of(&r.lease_id) {
+                self.dash_lease_frame(&rec);
+            }
         }
         // watermark monitor: tier transitions + breaker + RED sandbox revocations
         let tick = self.lease.tick_watermark(now_ms);
@@ -1986,6 +2013,11 @@ impl SupervisorCore {
                 "memory watermark tier {} (recovered from breach)",
                 sev_label
             );
+            // issue #204: tier change rides lease.state frames — push the new tier for
+            // every GRANTED lease (MemoryLeaseMonitor renders the tier chip from this)
+            for rec in self.lease.granted_leases() {
+                self.dash_lease_frame(&rec);
+            }
             let _ = self
                 .alerter
                 .alert(crate::alert::Alert {
@@ -2012,6 +2044,9 @@ impl SupervisorCore {
                     ts: now_ms / 1000,
                 })
                 .await;
+            if let Some(rec) = self.lease.record_of(&r.lease_id) {
+                self.dash_lease_frame(&rec);
+            }
         }
     }
 
