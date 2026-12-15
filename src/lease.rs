@@ -338,14 +338,12 @@ impl LeaseManager {
             self.mode = LeaseMode::FactoryMode;
             tracing::info!("lease mode restored to FACTORY_MODE (no active trainer leases)");
         }
-        if self.mode == LeaseMode::BenchExclusive
-            && !self
-                .leases
-                .values()
-                .any(|l| l.holds_memory())
+        if self.mode == LeaseMode::BenchExclusive && !self.leases.values().any(|l| l.holds_memory())
         {
             self.mode = LeaseMode::FactoryMode;
-            tracing::info!("lease mode restored to FACTORY_MODE (no active bench-exclusive leases)");
+            tracing::info!(
+                "lease mode restored to FACTORY_MODE (no active bench-exclusive leases)"
+            );
         }
     }
 
@@ -470,7 +468,9 @@ impl LeaseManager {
                     tracing::info!("lease mode switched to TRAINING_MODE");
                 }
                 if self.mode == LeaseMode::TrainingMode && self.has_pending_drain() {
-                    tracing::info!("TRAINING_MODE acquire: drain still pending, caller must retry (QUEUED_DRAINING)");
+                    tracing::info!(
+                        "TRAINING_MODE acquire: drain still pending, caller must retry (QUEUED_DRAINING)"
+                    );
                     return LeaseGrant {
                         status: GrantStatus::QueuedDraining,
                         ..denied_grant()
@@ -543,7 +543,10 @@ impl LeaseManager {
                         for lease_id in &active {
                             self.revoke_record(lease_id, RevokeReason::ModeSwitch, now_ms);
                         }
-                        tracing::info!(revoked = active.len(), "BENCH_EXCLUSIVE acquire: revoked factory leases, caller must retry (QUEUED_DRAINING)");
+                        tracing::info!(
+                            revoked = active.len(),
+                            "BENCH_EXCLUSIVE acquire: revoked factory leases, caller must retry (QUEUED_DRAINING)"
+                        );
                         self.mode = LeaseMode::BenchExclusive;
                         return LeaseGrant {
                             status: GrantStatus::QueuedDraining,
@@ -1278,9 +1281,20 @@ mod tests {
     #[test]
     fn test_bench_exclusive_revokes_inference() {
         let mut m = mgr();
-        let g = m.acquire(acquire_params("inf-1", LeaseRole::Inference, LeaseMode::FactoryMode, 4096), 1000);
+        let g = m.acquire(
+            acquire_params("inf-1", LeaseRole::Inference, LeaseMode::FactoryMode, 4096),
+            1000,
+        );
         assert!(matches!(g.status, GrantStatus::Granted));
-        let g2 = m.acquire(acquire_params("bench-1", LeaseRole::Sandbox, LeaseMode::BenchExclusive, 4096), 2000);
+        let g2 = m.acquire(
+            acquire_params(
+                "bench-1",
+                LeaseRole::Sandbox,
+                LeaseMode::BenchExclusive,
+                4096,
+            ),
+            2000,
+        );
         assert!(matches!(g2.status, GrantStatus::QueuedDraining));
         let s = m.state_json(2000);
         assert_eq!(s["mode"], "BENCH_EXCLUSIVE");
@@ -1289,9 +1303,20 @@ mod tests {
     #[test]
     fn test_bench_exclusive_then_training() {
         let mut m = mgr();
-        let g = m.acquire(acquire_params("bench-1", LeaseRole::Sandbox, LeaseMode::BenchExclusive, 4096), 1000);
+        let g = m.acquire(
+            acquire_params(
+                "bench-1",
+                LeaseRole::Sandbox,
+                LeaseMode::BenchExclusive,
+                4096,
+            ),
+            1000,
+        );
         assert!(matches!(g.status, GrantStatus::Granted));
-        let g2 = m.acquire(acquire_params("train-1", LeaseRole::Trainer, LeaseMode::TrainingMode, 4096), 2000);
+        let g2 = m.acquire(
+            acquire_params("train-1", LeaseRole::Trainer, LeaseMode::TrainingMode, 4096),
+            2000,
+        );
         assert!(matches!(g2.status, GrantStatus::QueuedDraining));
         let s = m.state_json(2000);
         assert_eq!(s["mode"], "TRAINING_MODE");
@@ -1300,9 +1325,24 @@ mod tests {
     #[test]
     fn test_bench_exclusive_restores_inference() {
         let mut m = mgr();
-        let g = m.acquire(acquire_params("bench-1", LeaseRole::Sandbox, LeaseMode::BenchExclusive, 4096), 1000);
+        let g = m.acquire(
+            acquire_params(
+                "bench-1",
+                LeaseRole::Sandbox,
+                LeaseMode::BenchExclusive,
+                4096,
+            ),
+            1000,
+        );
         assert!(matches!(g.status, GrantStatus::Granted));
-        m.release(LeaseReleaseParams { lease_id: g.lease_id.clone().unwrap(), fencing_token: g.fencing_token.unwrap() }, 2000).unwrap();
+        m.release(
+            LeaseReleaseParams {
+                lease_id: g.lease_id.clone().unwrap(),
+                fencing_token: g.fencing_token.unwrap(),
+            },
+            2000,
+        )
+        .unwrap();
         let s = m.state_json(2000);
         assert_eq!(s["mode"], "FACTORY_MODE");
     }
@@ -1310,16 +1350,38 @@ mod tests {
     #[test]
     fn test_inference_denied_during_bench_exclusive() {
         let mut m = mgr();
-        let _ = m.acquire(acquire_params("bench-1", LeaseRole::Sandbox, LeaseMode::BenchExclusive, 4096), 1000);
-        let g = m.acquire(acquire_params("inf-1", LeaseRole::Inference, LeaseMode::FactoryMode, 4096), 2000);
+        let _ = m.acquire(
+            acquire_params(
+                "bench-1",
+                LeaseRole::Sandbox,
+                LeaseMode::BenchExclusive,
+                4096,
+            ),
+            1000,
+        );
+        let g = m.acquire(
+            acquire_params("inf-1", LeaseRole::Inference, LeaseMode::FactoryMode, 4096),
+            2000,
+        );
         assert!(matches!(g.status, GrantStatus::Denied));
     }
 
     #[test]
     fn test_training_preempts_bench_exclusive() {
         let mut m = mgr();
-        let _ = m.acquire(acquire_params("bench-1", LeaseRole::Sandbox, LeaseMode::BenchExclusive, 4096), 1000);
-        let g = m.acquire(acquire_params("train-1", LeaseRole::Trainer, LeaseMode::TrainingMode, 4096), 2000);
+        let _ = m.acquire(
+            acquire_params(
+                "bench-1",
+                LeaseRole::Sandbox,
+                LeaseMode::BenchExclusive,
+                4096,
+            ),
+            1000,
+        );
+        let g = m.acquire(
+            acquire_params("train-1", LeaseRole::Trainer, LeaseMode::TrainingMode, 4096),
+            2000,
+        );
         assert!(matches!(g.status, GrantStatus::QueuedDraining));
         let s = m.state_json(2000);
         assert_eq!(s["mode"], "TRAINING_MODE");
