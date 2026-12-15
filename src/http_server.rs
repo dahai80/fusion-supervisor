@@ -138,6 +138,54 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     })
 }
 
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> anyhow::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+
+    let mut buffer = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(header_end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            let body_start = header_end + 4;
+            let headers = String::from_utf8_lossy(&buffer[..header_end]);
+            let content_length = headers
+                .split("\r\n")
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let total = body_start
+                .checked_add(content_length)
+                .filter(|total| *total <= MAX_REQUEST_BYTES)
+                .ok_or_else(|| anyhow::anyhow!("http request exceeds size limit"))?;
+            while buffer.len() < total {
+                let n = stream.read(&mut chunk).await?;
+                if n == 0 {
+                    anyhow::bail!("http request body truncated");
+                }
+                buffer.extend_from_slice(&chunk[..n]);
+                if buffer.len() > MAX_REQUEST_BYTES {
+                    anyhow::bail!("http request exceeds size limit");
+                }
+            }
+            return Ok(buffer);
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            if buffer.is_empty() {
+                return Ok(buffer);
+            }
+            anyhow::bail!("http request headers truncated");
+        }
+        buffer.extend_from_slice(&chunk[..n]);
+        if buffer.len() > MAX_REQUEST_BYTES {
+            anyhow::bail!("http request exceeds size limit");
+        }
+    }
+}
+
 pub async fn handle_conn(
     stream: &mut tokio::net::TcpStream,
     peer: &str,
@@ -146,13 +194,9 @@ pub async fn handle_conn(
     web_dir: &Option<PathBuf>,
     shutdown_tx: &SharedShutdownTx,
 ) -> anyhow::Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut buf = vec![0u8; MAX_REQUEST_BYTES];
-    let n = stream.read(&mut buf).await?;
-    if n == 0 {
-        return Ok(());
-    }
-    let req = parse_request(&String::from_utf8_lossy(&buf[..n]));
+    use tokio::io::AsyncWriteExt;
+    let raw = read_http_request(stream).await?;
+    let req = parse_request(&String::from_utf8_lossy(&raw));
 
     // issue #204/#206: SSE dashboard stream — this connection stays open (never enters
     // route(), which writes one response and closes).
