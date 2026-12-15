@@ -1282,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "fusion-supervisor"
-version = "0.1.99"
+version = "0.1.101"
 dependencies = [
  "anyhow",
  "clap",

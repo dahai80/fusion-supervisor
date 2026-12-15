@@ -409,13 +409,22 @@ async fn run_daemon(cfg: Config) -> anyhow::Result<()> {
     let http_handle = if let Some(listener) = tcp_listener {
         let core_http = core.clone();
         let token_http = std::env::var("FUSION_SV_TOKEN").ok();
+        let dashboard_token_http = resolve_dashboard_token(
+            token_http.clone(),
+            std::env::var("FUSION_SV_DASHBOARD_TOKEN").ok(),
+        );
+        tracing::info!(
+            scoped = dashboard_token_http.is_some() && token_http.is_none(),
+            "dashboard HTTP authentication configured"
+        );
         let web_dir = cfg.web_dir.clone();
         let shutdown_for_http = shutdown_shared.clone();
         Some(tokio::spawn(async move {
-            if let Err(e) = fusion_supervisor::http_server::serve_on(
+            if let Err(e) = fusion_supervisor::http_server::serve_on_with_dashboard_token(
                 core_http,
                 listener,
                 token_http,
+                dashboard_token_http,
                 web_dir,
                 shutdown_for_http,
             )
@@ -661,8 +670,36 @@ async fn cli_ping(cfg: Config) -> anyhow::Result<()> {
     }
 }
 
-// issue #114: single-instance guard testability — FUSION_SV_LOCK_PATH points at a temp file,
-// never touching the real ~/.fusion-sv/daemon.lock (a production daemon may be holding it).
+// issue #218: nonblank dashboard-scoped credentials take precedence; blank values preserve
+// global-token compatibility and match cowork's trimmed producer credential resolution.
+fn resolve_dashboard_token(
+    global_token: Option<String>,
+    scoped_token: Option<String>,
+) -> Option<String> {
+    scoped_token
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .or(global_token)
+}
+
+#[cfg(test)]
+mod dashboard_auth_tests {
+    use super::*;
+
+    #[test]
+    fn scoped_token_is_trimmed_and_preferred() {
+        let token =
+            resolve_dashboard_token(Some("global-token".into()), Some(" scoped-token \n".into()));
+        assert_eq!(token.as_deref(), Some("scoped-token"));
+    }
+
+    #[test]
+    fn blank_scoped_token_falls_back_to_global() {
+        let token = resolve_dashboard_token(Some("global-token".into()), Some("   ".into()));
+        assert_eq!(token.as_deref(), Some("global-token"));
+    }
+}
+
 #[cfg(test)]
 mod daemon_lock_tests {
     use super::*;

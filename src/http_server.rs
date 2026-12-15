@@ -58,12 +58,26 @@ pub async fn serve_on(
     web_dir: Option<String>,
     shutdown_tx: SharedShutdownTx,
 ) -> anyhow::Result<()> {
+    let dashboard_token = token.clone();
+    serve_on_with_dashboard_token(core, listener, token, dashboard_token, web_dir, shutdown_tx)
+        .await
+}
+
+pub async fn serve_on_with_dashboard_token(
+    core: Arc<tokio::sync::Mutex<SupervisorCore>>,
+    listener: tokio::net::TcpListener,
+    token: Option<String>,
+    dashboard_token: Option<String>,
+    web_dir: Option<String>,
+    shutdown_tx: SharedShutdownTx,
+) -> anyhow::Result<()> {
     let web_dir = web_dir.map(PathBuf::from);
     loop {
         match listener.accept().await {
             Ok((mut stream, peer)) => {
                 let core = core.clone();
                 let token = token.clone();
+                let dashboard_token = dashboard_token.clone();
                 let web_dir = web_dir.clone();
                 let shutdown_tx = shutdown_tx.clone();
                 tokio::spawn(async move {
@@ -72,6 +86,7 @@ pub async fn serve_on(
                         &peer.to_string(),
                         &core,
                         &token,
+                        &dashboard_token,
                         &web_dir,
                         &shutdown_tx,
                     )
@@ -191,6 +206,7 @@ pub async fn handle_conn(
     peer: &str,
     core: &Arc<tokio::sync::Mutex<SupervisorCore>>,
     token: &Option<String>,
+    dashboard_token: &Option<String>,
     web_dir: &Option<PathBuf>,
     shutdown_tx: &SharedShutdownTx,
 ) -> anyhow::Result<()> {
@@ -201,9 +217,18 @@ pub async fn handle_conn(
     // issue #204/#206: SSE dashboard stream — this connection stays open (never enters
     // route(), which writes one response and closes).
     if req.method == "GET" && req.path == "/admin/api/stream/dashboard" {
-        return handle_sse_dashboard(stream, &req, core, token).await;
+        return handle_sse_dashboard(stream, &req, core, dashboard_token).await;
     }
-    let resp = route(&req, peer, core, token, web_dir, shutdown_tx).await;
+    let resp = route(
+        &req,
+        peer,
+        core,
+        token,
+        dashboard_token,
+        web_dir,
+        shutdown_tx,
+    )
+    .await;
     stream.write_all(resp.as_bytes()).await?;
     Ok(())
 }
@@ -281,6 +306,7 @@ async fn route(
     peer: &str,
     core: &Arc<tokio::sync::Mutex<SupervisorCore>>,
     token: &Option<String>,
+    dashboard_token: &Option<String>,
     web_dir: &Option<PathBuf>,
     shutdown_tx: &SharedShutdownTx,
 ) -> String {
@@ -513,7 +539,7 @@ async fn route(
         // issue #209: producer ingestion is separate from alert ingestion. Preserve
         // the producer's contract envelope; never infer or relabel event evidence.
         ("POST", "/admin/api/dashboard/events") => {
-            if let Some(expected) = token
+            if let Some(expected) = dashboard_token
                 && expected != &req.token
             {
                 return http_text(
