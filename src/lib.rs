@@ -4,6 +4,7 @@ pub mod cli;
 pub mod compose;
 pub mod compose_tracker;
 pub mod config;
+pub mod dashboard;
 pub mod dep_map;
 pub mod env_map;
 pub mod http_server;

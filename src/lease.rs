@@ -169,6 +169,27 @@ impl LeaseRecord {
     }
 }
 
+// issue #204: wire-label helpers for DashboardEventV1 lease.state frames
+impl LeaseRole {
+    pub fn label(&self) -> &'static str {
+        match self {
+            LeaseRole::Trainer => "trainer",
+            LeaseRole::Inference => "inference",
+            LeaseRole::Sandbox => "sandbox",
+        }
+    }
+}
+
+impl LeaseState {
+    pub fn label(&self) -> &'static str {
+        match self {
+            LeaseState::Granted => "GRANTED",
+            LeaseState::Expired => "EXPIRED",
+            LeaseState::Revoked => "REVOKED",
+        }
+    }
+}
+
 // ---- watermark tiers + breaker ----
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,6 +287,20 @@ impl LeaseManager {
     // issue #202: holder lookup for event attribution before a release removes the record
     pub fn holder_of(&self, lease_id: &str) -> Option<String> {
         self.leases.get(lease_id).map(|l| l.holder_id.clone())
+    }
+
+    // issue #204: record snapshot for dashboard frame emission (renew arm)
+    pub fn record_of(&self, lease_id: &str) -> Option<LeaseRecord> {
+        self.leases.get(lease_id).cloned()
+    }
+
+    // issue #204: snapshots of all GRANTED leases (watermark tier-change frames)
+    pub fn granted_leases(&self) -> Vec<LeaseRecord> {
+        self.leases
+            .values()
+            .filter(|l| l.state == LeaseState::Granted)
+            .cloned()
+            .collect()
     }
 
     fn next_lease_id(&mut self, now_ms: u64) -> String {

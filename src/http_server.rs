@@ -13,6 +13,8 @@
 //                                (issue #25; Authorization: Bearer / x-token)
 //   POST /api/v1/alerts/ingest   external alert ingestion (issue #139, token; event persisted +
 //                                optional webhook forward, dedup_key optional)
+//   GET  /admin/api/stream/dashboard   SSE DashboardEventV1 stream (issue #204/#206, token
+//                                when configured; loopback-only bind is the no-token boundary)
 //   GET  other paths             web console static files (web_dir config, issue #25)
 // Security boundary: listener binds loopback (metrics_addr, default 127.0.0.1:9100);
 // mutation token validation is identical to UDS (FUSION_SV_TOKEN).
@@ -151,9 +153,82 @@ pub async fn handle_conn(
     }
     let req = parse_request(&String::from_utf8_lossy(&buf[..n]));
 
+    // issue #204/#206: SSE dashboard stream — this connection stays open (never enters
+    // route(), which writes one response and closes).
+    if req.method == "GET" && req.path == "/admin/api/stream/dashboard" {
+        return handle_sse_dashboard(stream, &req, core, token).await;
+    }
     let resp = route(&req, peer, core, token, web_dir, shutdown_tx).await;
     stream.write_all(resp.as_bytes()).await?;
     Ok(())
+}
+
+// issue #204: authenticated SSE endpoint — GET /admin/api/stream/dashboard pushes
+// DashboardEventV1 lease.state frames as they happen plus heartbeat comments for idle
+// keep-alive. Auth matches the mutation surface (token must match when configured;
+// loopback-only bind is the no-token boundary).
+async fn handle_sse_dashboard(
+    stream: &mut tokio::net::TcpStream,
+    req: &Request,
+    core: &Arc<tokio::sync::Mutex<SupervisorCore>>,
+    token: &Option<String>,
+) -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    if let Some(expected) = token
+        && expected != &req.token
+    {
+        let resp = http_text(
+            "401 Unauthorized",
+            "application/json",
+            "{\"error\":\"invalid token\"}",
+        );
+        stream.write_all(resp.as_bytes()).await?;
+        return Ok(());
+    }
+    // subscribe before anything else — no frame can slip between subscribe and the
+    // first read (broadcast buffers from subscribe onward)
+    let mut rx = {
+        let c = core.lock().await;
+        c.dash.subscribe()
+    };
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+    stream.write_all(head.as_bytes()).await?;
+    stream
+        .write_all(b"retry: 3000\n\n: dashboard stream (lease.state)\n\n")
+        .await?;
+    stream.flush().await?;
+    let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(
+        crate::dashboard::SSE_HEARTBEAT_SECS,
+    ));
+    loop {
+        tokio::select! {
+            _ = heartbeat.tick() => {
+                if stream.write_all(b": ping\n\n").await.is_err() {
+                    return Ok(());
+                }
+                let _ = stream.flush().await;
+            }
+            frame = rx.recv() => {
+                match frame {
+                    Ok(f) => {
+                        let wire = format!("event: {}\ndata: {}\n\n", f.event, f.data);
+                        if stream.write_all(wire.as_bytes()).await.is_err() {
+                            return Ok(());
+                        }
+                        let _ = stream.flush().await;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        let wire = format!(": lagged, {} frame(s) dropped\n\n", n);
+                        if stream.write_all(wire.as_bytes()).await.is_err() {
+                            return Ok(());
+                        }
+                        let _ = stream.flush().await;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            }
+        }
+    }
 }
 
 async fn route(
@@ -431,11 +506,16 @@ async fn route(
             // ephemeral port owner's pid+process name, best-effort — a bare port number is
             // not attributable after the fact; two mistaken fusion-mlx bench kills proved it).
             // Do not overwrite an origin supplied in the request body.
-            if params
-                .get("origin")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .is_empty()
+            // lease.* params are schema-strict (deny_unknown_fields, contracts/v1
+            // memory_lease.schema.json) — injecting origin would fail the wire contract.
+            // Holder identity rides the params themselves; events persist under holder_id.
+            let is_lease_method = method.starts_with("lease.");
+            if !is_lease_method
+                && params
+                    .get("origin")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .is_empty()
             {
                 params["origin"] =
                     json!(format!("http {} {} from {}", m, p, caller_identity(peer)));
