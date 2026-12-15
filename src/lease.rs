@@ -18,6 +18,7 @@ pub type MemorySampleFn = Arc<dyn Fn() -> Option<(u64, u64)> + Send + Sync>;
 pub enum LeaseMode {
     FactoryMode,
     TrainingMode,
+    BenchExclusive,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,6 +338,13 @@ impl LeaseManager {
             self.mode = LeaseMode::FactoryMode;
             tracing::info!("lease mode restored to FACTORY_MODE (no active trainer leases)");
         }
+        if self.mode == LeaseMode::BenchExclusive && !self.leases.values().any(|l| l.holds_memory())
+        {
+            self.mode = LeaseMode::FactoryMode;
+            tracing::info!(
+                "lease mode restored to FACTORY_MODE (no active bench-exclusive leases)"
+            );
+        }
     }
 
     fn grant_new(
@@ -409,6 +417,31 @@ impl LeaseManager {
                 denied_grant()
             }
             (LeaseMode::TrainingMode, LeaseRole::Trainer) => {
+                if self.mode == LeaseMode::BenchExclusive {
+                    let active: Vec<String> = self
+                        .leases
+                        .values()
+                        .filter(|l| l.role != LeaseRole::Trainer && l.holds_memory())
+                        .map(|l| l.lease_id.clone())
+                        .collect();
+                    let draining = self.has_pending_drain();
+                    if !active.is_empty() || draining {
+                        for lease_id in &active {
+                            self.revoke_record(lease_id, RevokeReason::ModeSwitch, now_ms);
+                        }
+                        tracing::info!(
+                            revoked = active.len(),
+                            "TRAINING_MODE acquire: revoked bench-exclusive leases, caller must retry (QUEUED_DRAINING)"
+                        );
+                        self.mode = LeaseMode::TrainingMode;
+                        return LeaseGrant {
+                            status: GrantStatus::QueuedDraining,
+                            ..denied_grant()
+                        };
+                    }
+                    self.mode = LeaseMode::TrainingMode;
+                    tracing::info!("lease mode switched to TRAINING_MODE");
+                }
                 if self.mode == LeaseMode::FactoryMode {
                     let active: Vec<String> = self
                         .leases
@@ -423,8 +456,9 @@ impl LeaseManager {
                         }
                         tracing::info!(
                             revoked = active.len(),
-                            "TRAINING_MODE acquire: revoked factory leases, caller must retry (QUEUED_DRAINING)"
+                            "TRAINING_MODE acquire: revoked factory/bench leases, caller must retry (QUEUED_DRAINING)"
                         );
+                        self.mode = LeaseMode::TrainingMode;
                         return LeaseGrant {
                             status: GrantStatus::QueuedDraining,
                             ..denied_grant()
@@ -432,6 +466,15 @@ impl LeaseManager {
                     }
                     self.mode = LeaseMode::TrainingMode;
                     tracing::info!("lease mode switched to TRAINING_MODE");
+                }
+                if self.mode == LeaseMode::TrainingMode && self.has_pending_drain() {
+                    tracing::info!(
+                        "TRAINING_MODE acquire: drain still pending, caller must retry (QUEUED_DRAINING)"
+                    );
+                    return LeaseGrant {
+                        status: GrantStatus::QueuedDraining,
+                        ..denied_grant()
+                    };
                 }
                 let held = self.role_budget_held(LeaseRole::Trainer);
                 if held + p.memory_budget_mb > self.cfg.training_mb {
@@ -454,6 +497,10 @@ impl LeaseManager {
                 denied_grant()
             }
             (LeaseMode::FactoryMode, role @ (LeaseRole::Inference | LeaseRole::Sandbox)) => {
+                if self.mode == LeaseMode::BenchExclusive {
+                    tracing::warn!(holder = %p.holder_id, "lease acquire denied: FACTORY_MODE blocked during BENCH_EXCLUSIVE");
+                    return denied_grant();
+                }
                 if self.tier == MemoryTier::Yellow && role == LeaseRole::Sandbox {
                     tracing::warn!(
                         holder = %p.holder_id,
@@ -478,6 +525,52 @@ impl LeaseManager {
                     return denied_grant();
                 }
                 self.grant_new(&p, now_ms, p.memory_budget_mb)
+            }
+            (LeaseMode::BenchExclusive, role @ (LeaseRole::Inference | LeaseRole::Sandbox)) => {
+                if self.mode == LeaseMode::TrainingMode {
+                    tracing::warn!(holder = %p.holder_id, "lease acquire denied: BENCH_EXCLUSIVE blocked during TRAINING_MODE");
+                    return denied_grant();
+                }
+                if self.mode == LeaseMode::FactoryMode {
+                    let active: Vec<String> = self
+                        .leases
+                        .values()
+                        .filter(|l| l.holds_memory())
+                        .map(|l| l.lease_id.clone())
+                        .collect();
+                    let draining = self.has_pending_drain();
+                    if !active.is_empty() || draining {
+                        for lease_id in &active {
+                            self.revoke_record(lease_id, RevokeReason::ModeSwitch, now_ms);
+                        }
+                        tracing::info!(
+                            revoked = active.len(),
+                            "BENCH_EXCLUSIVE acquire: revoked factory leases, caller must retry (QUEUED_DRAINING)"
+                        );
+                        self.mode = LeaseMode::BenchExclusive;
+                        return LeaseGrant {
+                            status: GrantStatus::QueuedDraining,
+                            ..denied_grant()
+                        };
+                    }
+                    self.mode = LeaseMode::BenchExclusive;
+                    tracing::info!("lease mode switched to BENCH_EXCLUSIVE");
+                }
+                let cap = if role == LeaseRole::Inference {
+                    self.cfg.factory_inference_mb
+                } else {
+                    self.cfg.factory_sandbox_mb
+                };
+                let held = self.role_budget_held(role);
+                if held + p.memory_budget_mb > cap {
+                    tracing::warn!(holder = %p.holder_id, held_mb = held, want_mb = p.memory_budget_mb, cap_mb = cap, "lease acquire denied: role quota exceeded");
+                    return denied_grant();
+                }
+                self.grant_new(&p, now_ms, p.memory_budget_mb)
+            }
+            (LeaseMode::BenchExclusive, LeaseRole::Trainer) => {
+                tracing::warn!(holder = %p.holder_id, "lease acquire denied: trainer lease requires TRAINING_MODE");
+                denied_grant()
             }
         }
     }
@@ -917,7 +1010,7 @@ mod tests {
         );
         assert_eq!(g.status, GrantStatus::QueuedDraining);
         assert_eq!(m.lease_count(), 1); // revoked record held through the drain window
-        assert_eq!(m.mode(), LeaseMode::FactoryMode);
+        assert_eq!(m.mode(), LeaseMode::TrainingMode); // mode switches immediately on request
         // retry while the drain window is still open → still QUEUED_DRAINING
         let g2 = m.acquire(
             acquire_params(
@@ -1175,5 +1268,122 @@ mod tests {
         let v = serde_json::to_value(&grant).unwrap();
         assert_eq!(v["status"], "GRANTED");
         assert_eq!(v["fencing_token"], 7);
+    }
+
+    // ---- three-mode UMA lease FSM (digest res_2026-12-14 item 6) ----
+
+    #[test]
+    fn test_three_mode_inference_default() {
+        let m = mgr();
+        assert_eq!(m.mode(), LeaseMode::FactoryMode);
+    }
+
+    #[test]
+    fn test_bench_exclusive_revokes_inference() {
+        let mut m = mgr();
+        let g = m.acquire(
+            acquire_params("inf-1", LeaseRole::Inference, LeaseMode::FactoryMode, 4096),
+            1000,
+        );
+        assert!(matches!(g.status, GrantStatus::Granted));
+        let g2 = m.acquire(
+            acquire_params(
+                "bench-1",
+                LeaseRole::Sandbox,
+                LeaseMode::BenchExclusive,
+                4096,
+            ),
+            2000,
+        );
+        assert!(matches!(g2.status, GrantStatus::QueuedDraining));
+        let s = m.state_json(2000);
+        assert_eq!(s["mode"], "BENCH_EXCLUSIVE");
+    }
+
+    #[test]
+    fn test_bench_exclusive_then_training() {
+        let mut m = mgr();
+        let g = m.acquire(
+            acquire_params(
+                "bench-1",
+                LeaseRole::Sandbox,
+                LeaseMode::BenchExclusive,
+                4096,
+            ),
+            1000,
+        );
+        assert!(matches!(g.status, GrantStatus::Granted));
+        let g2 = m.acquire(
+            acquire_params("train-1", LeaseRole::Trainer, LeaseMode::TrainingMode, 4096),
+            2000,
+        );
+        assert!(matches!(g2.status, GrantStatus::QueuedDraining));
+        let s = m.state_json(2000);
+        assert_eq!(s["mode"], "TRAINING_MODE");
+    }
+
+    #[test]
+    fn test_bench_exclusive_restores_inference() {
+        let mut m = mgr();
+        let g = m.acquire(
+            acquire_params(
+                "bench-1",
+                LeaseRole::Sandbox,
+                LeaseMode::BenchExclusive,
+                4096,
+            ),
+            1000,
+        );
+        assert!(matches!(g.status, GrantStatus::Granted));
+        m.release(
+            LeaseReleaseParams {
+                lease_id: g.lease_id.clone().unwrap(),
+                fencing_token: g.fencing_token.unwrap(),
+            },
+            2000,
+        )
+        .unwrap();
+        let s = m.state_json(2000);
+        assert_eq!(s["mode"], "FACTORY_MODE");
+    }
+
+    #[test]
+    fn test_inference_denied_during_bench_exclusive() {
+        let mut m = mgr();
+        let _ = m.acquire(
+            acquire_params(
+                "bench-1",
+                LeaseRole::Sandbox,
+                LeaseMode::BenchExclusive,
+                4096,
+            ),
+            1000,
+        );
+        let g = m.acquire(
+            acquire_params("inf-1", LeaseRole::Inference, LeaseMode::FactoryMode, 4096),
+            2000,
+        );
+        assert!(matches!(g.status, GrantStatus::Denied));
+    }
+
+    #[test]
+    fn test_training_preempts_bench_exclusive() {
+        let mut m = mgr();
+        let _ = m.acquire(
+            acquire_params(
+                "bench-1",
+                LeaseRole::Sandbox,
+                LeaseMode::BenchExclusive,
+                4096,
+            ),
+            1000,
+        );
+        let g = m.acquire(
+            acquire_params("train-1", LeaseRole::Trainer, LeaseMode::TrainingMode, 4096),
+            2000,
+        );
+        assert!(matches!(g.status, GrantStatus::QueuedDraining));
+        let s = m.state_json(2000);
+        assert_eq!(s["mode"], "TRAINING_MODE");
     }
 }
