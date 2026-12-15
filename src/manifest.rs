@@ -200,6 +200,9 @@ pub fn layer_of(name: &str) -> Layer {
         "fusion-artifacts-engine",
         "fusion-plugins-ecosystem",
         "fusion-gateway-deploy",
+        // issue #216: fusion-event is a UDS event daemon that gateway's routing-events
+        // sink connects to at startup; it must start before gateway (Core layer).
+        "fusion-event",
     ];
     let cluster_prefix = "fusion-multi-node";
     if core.contains(&name) {

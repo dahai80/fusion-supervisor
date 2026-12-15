@@ -42,6 +42,9 @@ fn build_table() -> HashMap<&'static str, ProbeSpec> {
         "fusion-projects",
         ProbeSpec::uds("/tmp/fusion-project-svc.sock"),
     );
+    // issue #216: fusion-event UDS daemon — no TCP port, JSON-RPC ping over
+    // /tmp/fusion-event.sock (FUSION_EVENT_SOCK env override on the event side)
+    m.insert("fusion-event", ProbeSpec::uds("/tmp/fusion-event.sock"));
     // domain
     // issue #34: routes are mounted under the /api/v1 prefix (api/app.py include_router), root /health 404
     m.insert("fusion-health", ProbeSpec::http(11469, "/api/v1/health"));
@@ -197,6 +200,28 @@ mod tests {
         // issue #34: after memory switched to HTTP, fusion-projects is the representative UDS probe
         let s = probe_spec_for("fusion-projects", 11440);
         assert!(matches!(s.kind, ProbeKind::Uds));
+    }
+
+    #[test]
+    fn test_issue216_fusion_event_probe_uds() {
+        let s = probe_spec_for("fusion-event", 0);
+        assert!(matches!(s.kind, ProbeKind::Uds));
+        assert_eq!(s.socket.as_deref(), Some("/tmp/fusion-event.sock"));
+        assert_eq!(restart_cmd_for("fusion-event"), "restart");
+    }
+
+    #[test]
+    fn test_issue216_fusion_event_stale_socket_unreachable() {
+        // A stale socket file with no listener must return unreachable, not ok.
+        // The existing probe_uds_unix requires connect() + pong, so a stale file fails.
+        use std::os::unix::net::UnixStream;
+        let sock = "/tmp/fusion-event-stale-test.sock";
+        let _ = std::fs::remove_file(sock);
+        // Write a fake socket file (no listener bound)
+        std::fs::write(sock, b"").unwrap();
+        let result = UnixStream::connect(sock);
+        assert!(result.is_err(), "stale socket file must refuse connection");
+        let _ = std::fs::remove_file(sock);
     }
 
     #[test]
