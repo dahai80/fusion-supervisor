@@ -62,6 +62,22 @@ impl DashHub {
         }
     }
 
+    pub fn publish_envelope(&self, envelope: Value) {
+        let event = envelope
+            .get("event_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let source = envelope.get("source").and_then(Value::as_str).unwrap_or("");
+        let frame = DashFrame {
+            event,
+            data: envelope.to_string(),
+        };
+        if let Err(e) = self.tx.send(frame) {
+            tracing::debug!(err = %e, source, "external dash publish had no subscribers");
+        }
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<DashFrame> {
         self.tx.subscribe()
     }
