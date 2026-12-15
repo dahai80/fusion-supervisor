@@ -110,6 +110,10 @@ pub fn needs_shell_env(svc: &str) -> bool {
 // compose containers, unaffected).
 pub fn strip_env_for(svc: &str) -> &'static [&'static str] {
     match svc {
+        // issue #208: gateway loads config.yaml as the backend credential source;
+        // a stale daemon-inherited FUSION_MLX_API_KEY must not trigger its fail-closed
+        // config/env mismatch. Per-service env overlays still re-resolve explicitly.
+        "fusion-gateway" => &["FUSION_MLX_API_KEY"],
         "fusion-mlx" => &["FUSION_MLX_API_KEY"],
         // issue #45: fusion-health's config.py env outranks ~/.fusion-mlx/
         // settings.json — the old key in the daemon snapshot makes the backend
@@ -966,7 +970,11 @@ pub(crate) mod tests {
         assert!(needs_shell_env("fusion-trainer-bridge"));
     }
 
-    // issue #39/#40: fusion-mlx child processes strip FUSION_MLX_API_KEY
+    #[test]
+    fn test_issue208_gateway_strips_stale_mlx_backend_credential() {
+        assert_eq!(strip_env_for("fusion-gateway"), &["FUSION_MLX_API_KEY"]);
+    }
+
     // (prevents old-key pinning); other services do not strip. issue #45:
     // fusion-health strips too (config.py env outranks settings.json; the old
     // key makes the backend probe 401). issue #88: fusion-health also strips
@@ -979,7 +987,7 @@ pub(crate) mod tests {
             strip_env_for("fusion-health"),
             &["FUSION_MLX_API_KEY", "FUSION_CLIENT_KEY"]
         );
-        assert!(strip_env_for("fusion-gateway").is_empty());
+        assert_eq!(strip_env_for("fusion-gateway"), &["FUSION_MLX_API_KEY"]);
         assert!(strip_env_for("fusion-rag").is_empty());
     }
 
