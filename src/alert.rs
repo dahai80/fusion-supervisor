@@ -53,6 +53,9 @@ pub enum AlertKind {
     // issue #199: a lease was revoked (mode switch / pressure / budget / TTL) — audit signal
     // for holders that do not poll lease.state. Not deduped.
     LeaseRevoked,
+    // issue #200: a service's health-endpoint deploy_id differs from the configured expected
+    // value (stale build still serving traffic). Edge-latched per service until it matches.
+    DeployIdDrift,
 }
 
 impl AlertKind {
@@ -77,6 +80,7 @@ impl AlertKind {
             AlertKind::MemoryWatermarkYellow => "MemoryWatermarkYellow",
             AlertKind::MemoryWatermarkRed => "MemoryWatermarkRed",
             AlertKind::LeaseRevoked => "LeaseRevoked",
+            AlertKind::DeployIdDrift => "DeployIdDrift",
         }
     }
 }

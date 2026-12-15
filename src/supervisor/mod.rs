@@ -145,6 +145,9 @@ pub struct SupervisorCore {
     // issue #199: memory-lease runtime (LeaseManager). Enabled only via cfg.lease.enabled;
     // production new() wires the unified-memory sampler, test constructors leave it None.
     pub lease: crate::lease::LeaseManager,
+    // issue #200: per-service deploy_id drift alert latch (svc → latched). One alert per
+    // drift episode; cleared when the observed id matches the expected value again.
+    drift_latched: std::collections::HashMap<String, bool>,
 }
 
 impl SupervisorCore {
@@ -265,6 +268,7 @@ impl SupervisorCore {
             // issue #183: production wires the real rescue (brew services + port wait)
             pg_rescue: Some(Arc::new(real_pg_ensure)),
             lease,
+            drift_latched: std::collections::HashMap::new(),
         })
     }
 
@@ -359,6 +363,7 @@ impl SupervisorCore {
             // a test that needs it overrides the field directly
             pg_rescue: None,
             lease,
+            drift_latched: std::collections::HashMap::new(),
         }
     }
 
@@ -2009,6 +2014,149 @@ impl SupervisorCore {
                 .await;
         }
     }
+
+    // issue #200: deploy_id drift detection, phase 1 (locked, sync) — resolve expected ids
+    // and build fetch targets. HTTP latency happens in run_drift_fetches (outside any lock);
+    // phase 2 (finish_drift_checks) re-applies results under the lock. Called from the daemon
+    // tick_round in the same lock discipline as pending execs.
+    pub fn collect_drift_targets(&mut self) -> Vec<DriftTarget> {
+        if !self.cfg.deploy_drift.enabled || self.cfg.deploy_drift.services.is_empty() {
+            return Vec::new();
+        }
+        let mut targets = Vec::new();
+        for (svc, entry) in &self.cfg.deploy_drift.services {
+            let Some(expected) = resolve_expected_id(entry) else {
+                tracing::warn!(svc = %svc, "deploy_drift stamp_file unreadable, skipping");
+                continue;
+            };
+            let Some(runner) = self.runners.iter().find(|r| &r.def.name == svc) else {
+                // not a managed service (config typo) — registry owns the managed set
+                tracing::warn!(svc = %svc, "deploy_drift entry names an unmanaged service");
+                continue;
+            };
+            let spec = probe_map::probe_spec_for(svc, runner.def.port);
+            let Some(path) = spec.path.clone() else {
+                tracing::debug!(svc = %svc, "deploy_drift skipped: probe spec has no HTTP path");
+                continue;
+            };
+            if !matches!(spec.kind, crate::probe::ProbeKind::Http) {
+                tracing::debug!(svc = %svc, "deploy_drift skipped: probe spec is not HTTP");
+                continue;
+            }
+            targets.push(DriftTarget {
+                svc: svc.clone(),
+                expected,
+                url: format!("http://127.0.0.1:{}{}", runner.def.port, path),
+            });
+        }
+        targets
+    }
+
+    // issue #200: phase 2 (locked) — compare observed deploy ids, latch/alert on drift,
+    // clear the latch on recovery. observed None (fetch fail / no deploy_id field) is
+    // skip-silent: the health probe already owns unreachability alerting.
+    pub async fn finish_drift_checks(
+        &mut self,
+        results: Vec<(String, String, Option<String>)>,
+        now_ts: u64,
+    ) {
+        for (svc, expected, observed) in results {
+            let Some(observed) = observed else {
+                continue;
+            };
+            let drifting = observed != expected;
+            let latched = self.drift_latched.get(&svc).copied().unwrap_or(false);
+            if drifting && !latched {
+                let detail = format!(
+                    "deploy_id drift: expected {expected}, serving {observed} (stale build)"
+                );
+                tracing::warn!(svc = %svc, "{}", detail);
+                self.drift_latched.insert(svc.clone(), true);
+                let _ = self
+                    .alerter
+                    .alert(crate::alert::Alert {
+                        service: svc.clone(),
+                        kind: crate::alert::AlertKind::DeployIdDrift,
+                        detail,
+                        ts: now_ts,
+                    })
+                    .await;
+            } else if !drifting && latched {
+                self.drift_latched.insert(svc.clone(), false);
+                tracing::info!(svc = %svc, expected = %expected, "deploy_id drift cleared");
+                if let Err(e) = self.store.record_event(
+                    &svc,
+                    "DeployIdMatch",
+                    &format!("deploy_id back to {expected}"),
+                    now_ts,
+                    "native",
+                    "info",
+                ) {
+                    tracing::warn!(err = %e, "deploy drift event write fail");
+                }
+            }
+        }
+    }
+}
+
+// issue #200: one drift check unit — collected under the lock, fetched outside it
+pub struct DriftTarget {
+    pub svc: String,
+    pub expected: String,
+    pub url: String,
+}
+
+impl SupervisorCore {
+    // issue #200: phase between the locks — concurrent health-endpoint fetches (JoinSet,
+    // 2s cap each). Returns (svc, expected, observed) triples for finish_drift_checks.
+    pub async fn run_drift_fetches(
+        targets: Vec<DriftTarget>,
+    ) -> Vec<(String, String, Option<String>)> {
+        let mut set = tokio::task::JoinSet::new();
+        for t in targets {
+            set.spawn(async move {
+                let observed = fetch_deploy_id(&t.url).await;
+                (t.svc, t.expected, observed)
+            });
+        }
+        let mut out = Vec::new();
+        while let Some(res) = set.join_next().await {
+            if let Ok(triple) = res {
+                out.push(triple);
+            }
+        }
+        out
+    }
+}
+
+// issue #200: expected deploy id from config — literal, or stamp file contents (trimmed).
+// A missing/unreadable stamp file skips the check (deploy tooling owns the stamp; a
+// not-yet-stamped deploy is not drift evidence).
+fn resolve_expected_id(entry: &crate::config::DeployDriftEntry) -> Option<String> {
+    if let Some(exp) = &entry.expected {
+        return Some(exp.trim().to_string());
+    }
+    let path = entry.stamp_file.as_ref()?;
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+// issue #200: fetch the health endpoint and extract deploy_id (short SHA or "dev").
+// no_proxy: loopback semantics never depend on the system proxy (issue #150 lesson).
+pub async fn fetch_deploy_id(url: &str) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .no_proxy()
+        .build()
+        .ok()?;
+    let resp = client.get(url).send().await.ok()?;
+    let body: serde_json::Value = resp.json().await.ok()?;
+    body.get("deploy_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 // issue #137: job cursors restored from meta (config present but meta missing → 0, due on first start).
@@ -5497,5 +5645,105 @@ mod tests {
         let pins = load_boot_pins(&Arc::new(s));
         assert_eq!(pins.get("fusion-rag"), Some(&PinMode::Auto));
         assert_eq!(pins.get("fusion-health"), Some(&PinMode::Manual));
+    }
+
+    // issue #200: deploy_id drift detection
+    #[test]
+    fn test_issue200_resolve_expected_id() {
+        let e = crate::config::DeployDriftEntry {
+            expected: Some(" abc123 ".into()),
+            stamp_file: None,
+        };
+        assert_eq!(resolve_expected_id(&e).as_deref(), Some("abc123"));
+        let dir = std::env::temp_dir().join(format!("fusion-sv-drift-{}-1", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stamp = dir.join("deploy.stamp");
+        std::fs::write(&stamp, "def456\n").unwrap();
+        let e2 = crate::config::DeployDriftEntry {
+            expected: None,
+            stamp_file: Some(stamp.to_string_lossy().into_owned()),
+        };
+        assert_eq!(resolve_expected_id(&e2).as_deref(), Some("def456"));
+        let e3 = crate::config::DeployDriftEntry {
+            expected: None,
+            stamp_file: Some("/nonexistent/deploy.stamp".into()),
+        };
+        assert_eq!(resolve_expected_id(&e3), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_issue200_drift_latch_and_recovery() {
+        let defs = vec![def("fusion-mlx", Layer::Core, 11434)];
+        let mut core = SupervisorCore::new_with_fns(
+            defs,
+            fake_cfg(),
+            |_| ProbeResult::Healthy { latency_ms: 1 },
+            |_, _, _| Ok(()),
+        );
+        let drift = vec![(
+            "fusion-mlx".to_string(),
+            "abc123".to_string(),
+            Some("999aaa".to_string()),
+        )];
+        // first drifting sample: alert + latch
+        core.finish_drift_checks(drift.clone(), 1000).await;
+        assert_eq!(core.drift_latched.get("fusion-mlx"), Some(&true));
+        let evs = core.store.recent_events_all(50).unwrap();
+        assert!(
+            evs.iter()
+                .any(|e| e.kind == "DeployIdDrift" && e.service == "fusion-mlx")
+        );
+        // latched: no second alert
+        let before = core.alerter.alerts_emitted();
+        core.finish_drift_checks(drift, 1001).await;
+        assert_eq!(core.alerter.alerts_emitted(), before);
+        // recovery: latch cleared + match event
+        let rec = vec![(
+            "fusion-mlx".to_string(),
+            "abc123".to_string(),
+            Some("abc123".to_string()),
+        )];
+        core.finish_drift_checks(rec, 1002).await;
+        assert_eq!(core.drift_latched.get("fusion-mlx"), Some(&false));
+        let evs = core.store.recent_events_all(50).unwrap();
+        assert!(evs.iter().any(|e| e.kind == "DeployIdMatch"));
+    }
+
+    #[test]
+    fn test_issue200_collect_targets_gates() {
+        let defs = vec![def("fusion-mlx", Layer::Core, 11434)];
+        let mut cfg = fake_cfg();
+        cfg.deploy_drift = crate::config::DeployDriftConfig {
+            enabled: true,
+            services: std::collections::HashMap::from([(
+                "fusion-mlx".to_string(),
+                crate::config::DeployDriftEntry {
+                    expected: Some("abc123".into()),
+                    stamp_file: None,
+                },
+            )]),
+        };
+        let mut core = SupervisorCore::new_with_fns(
+            defs.clone(),
+            cfg.clone(),
+            |_| ProbeResult::Healthy { latency_ms: 1 },
+            |_, _, _| Ok(()),
+        );
+        // fusion-mlx probe_map entry is HTTP with a path → target built
+        let t = core.collect_drift_targets();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].svc, "fusion-mlx");
+        assert!(t[0].url.contains("11434"));
+        assert_eq!(t[0].expected, "abc123");
+        // disabled → no targets
+        cfg.deploy_drift.enabled = false;
+        let mut core2 = SupervisorCore::new_with_fns(
+            defs,
+            cfg,
+            |_| ProbeResult::Healthy { latency_ms: 1 },
+            |_, _, _| Ok(()),
+        );
+        assert!(core2.collect_drift_targets().is_empty());
     }
 }

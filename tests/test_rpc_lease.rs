@@ -183,6 +183,89 @@ async fn test_issue199_lease_rpc_acquire_renew_release_state() {
     server_cleanup(&sock, &cfg.db_path);
 }
 
+#[tokio::test]
+async fn test_issue202_lease_rpc_operator_revoke() {
+    let cfg = lease_cfg(true);
+    let core = SupervisorCore::new(one_def(), cfg.clone()).unwrap();
+    let sock = format!("/tmp/fusion-sv-lease-revoke-{}.sock", std::process::id());
+    let _core = spawn_server(core, &sock).await;
+    let mut client = RpcClient::connect(&sock).await.unwrap();
+
+    let resp = client
+        .call(RpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "lease.acquire".into(),
+            params: json!({
+                "holder_id": "trainer-nightly", "role": "trainer", "requested_mode": "TRAINING_MODE",
+                "memory_budget_mb": 4096, "ttl_ms": 60000, "priority": 5
+            }),
+            id: 2,
+        })
+        .await
+        .unwrap();
+    let grant = resp.result.unwrap();
+    assert_eq!(grant["status"], "GRANTED");
+    let lease_id = grant["lease_id"].as_str().unwrap().to_string();
+
+    // operator revoke → REVOKED with holder attribution
+    let resp = client
+        .call(RpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "lease.revoke".into(),
+            params: json!({"lease_id": lease_id}),
+            id: 3,
+        })
+        .await
+        .unwrap();
+    let rev = resp.result.unwrap();
+    assert_eq!(rev["status"], "REVOKED");
+    assert_eq!(rev["holder_id"], "trainer-nightly");
+
+    // holder polling lease.state sees REVOKED
+    let resp = client
+        .call(RpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "lease.state".into(),
+            params: json!({}),
+            id: 4,
+        })
+        .await
+        .unwrap();
+    let state = resp.result.unwrap();
+    let entry = state["leases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["lease_id"] == lease_id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(entry["state"], "REVOKED");
+
+    // double revoke → error; missing lease_id → -32602
+    let resp = client
+        .call(RpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "lease.revoke".into(),
+            params: json!({"lease_id": lease_id}),
+            id: 5,
+        })
+        .await
+        .unwrap();
+    assert!(resp.error.unwrap().message.contains("already revoked"));
+    let resp = client
+        .call(RpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "lease.revoke".into(),
+            params: json!({}),
+            id: 6,
+        })
+        .await
+        .unwrap();
+    assert_eq!(resp.error.unwrap().code, -32602);
+
+    server_cleanup(&sock, &cfg.db_path);
+}
+
 fn server_cleanup(sock: &str, db: &std::path::Path) {
     let _ = std::fs::remove_file(sock);
     cleanup_db(db);

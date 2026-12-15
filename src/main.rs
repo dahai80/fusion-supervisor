@@ -56,6 +56,39 @@ enum Commands {
     /// history writes as the daemon-spawned loop, without the supervision tick or the daemon
     /// instance lock. For drills and launchd/cron-hosted operation.
     Tripwire,
+    /// Memory lease control plane (issue #202) — requires [lease] enabled on the daemon
+    Lease {
+        #[command(subcommand)]
+        cmd: LeaseCmd,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum LeaseCmd {
+    /// Acquire a lease for a holder
+    Acquire {
+        /// Holder identifier (e.g. trainer-nightly, fusion-rag)
+        holder_id: String,
+        /// Lease role
+        #[arg(long, default_value = "trainer")]
+        role: String,
+        /// Requested mode
+        #[arg(long, default_value = "TRAINING_MODE")]
+        mode: String,
+        /// Requested memory budget in MB (minimum 256)
+        #[arg(long)]
+        gb: u64,
+        /// Lease TTL in milliseconds (minimum 5000)
+        #[arg(long, default_value_t = 600_000)]
+        ttl: u64,
+        /// Priority 0-100 (higher evicts later under memory pressure)
+        #[arg(long, default_value_t = 10)]
+        priority: u32,
+    },
+    /// List current leases + mode/tier/breaker state
+    List,
+    /// Force-revoke a lease (drain window applies, holder sees REVOKED via lease.state)
+    Revoke { lease_id: String },
 }
 
 #[tokio::main]
@@ -93,6 +126,7 @@ async fn main() -> anyhow::Result<()> {
         Some(Commands::Backup) => cli_call(cfg, "backup").await,
         Some(Commands::Shutdown) => cli_call(cfg, "shutdown").await,
         Some(Commands::Tripwire) => run_tripwire(cfg).await,
+        Some(Commands::Lease { cmd }) => cli_lease(cfg, cmd).await,
     }
 }
 
@@ -311,7 +345,7 @@ async fn run_daemon(cfg: Config) -> anyhow::Result<()> {
                 // issue #122 phase-2: due restart execs scheduled by the tick run concurrently outside
                 // the core lock — start.sh (go build etc.) can take minutes; holding the lock would
                 // block RPC/HTTP status.
-                let execs = {
+                let collected = {
                     let mut c = core_inner.lock().await;
                     c.tick_all(now).await;
                     // issue #10/#113: backup schedule check (due → spawn_backup, fail-closed already alerted)
@@ -322,12 +356,22 @@ async fn run_daemon(cfg: Config) -> anyhow::Result<()> {
                     c.dispatch_due_jobs(now);
                     // issue #199: lease runtime tick (TTL reaper + watermark monitor; no-op unless enabled)
                     c.check_leases(now.saturating_mul(1000)).await;
-                    c.collect_pending_execs()
+                    // issue #200: drift targets collected under the lock (sync); fetches run outside it
+                    let drift = c.collect_drift_targets();
+                    (c.collect_pending_execs(), drift)
                 };
+                let (execs, drift) = collected;
                 if !execs.is_empty() {
                     let results = SupervisorCore::run_pending_execs(execs).await;
                     let mut c = core_inner.lock().await;
                     c.finish_pending_execs(now, results).await;
+                }
+                // issue #200: deploy_id drift fetches run outside the core lock (HTTP, 2s cap
+                // each), results re-applied under the lock — same discipline as pending execs
+                if !drift.is_empty() {
+                    let results = SupervisorCore::run_drift_fetches(drift).await;
+                    let mut c = core_inner.lock().await;
+                    c.finish_drift_checks(results, now).await;
                 }
                 // issue #168: log size rotation check (outside the lock — pays the copy cost only at
                 // the threshold, otherwise just a metadata stat; check_paths logs a WARN per failing
@@ -496,6 +540,54 @@ async fn cli_call(cfg: Config, method: &str) -> anyhow::Result<()> {
             .map(|v| v.to_string())
             .unwrap_or_else(|| "ok".into()),
     );
+    Ok(())
+}
+
+// issue #202: memory lease control plane CLI — thin UDS client over lease.* RPC
+async fn cli_lease(cfg: Config, cmd: LeaseCmd) -> anyhow::Result<()> {
+    let (method, params) = match cmd {
+        LeaseCmd::Acquire {
+            holder_id,
+            role,
+            mode,
+            gb,
+            ttl,
+            priority,
+        } => (
+            "lease.acquire",
+            serde_json::json!({
+                "holder_id": holder_id,
+                "role": role,
+                "requested_mode": mode,
+                "memory_budget_mb": gb.saturating_mul(1024),
+                "ttl_ms": ttl,
+                "priority": priority,
+                "origin": cli_origin(),
+            }),
+        ),
+        LeaseCmd::List => ("lease.state", serde_json::json!({})),
+        LeaseCmd::Revoke { lease_id } => (
+            "lease.revoke",
+            serde_json::json!({"lease_id": lease_id, "origin": cli_origin()}),
+        ),
+    };
+    let mut client = connect_client(&cfg).await?;
+    let req = RpcRequest {
+        jsonrpc: "2.0".into(),
+        method: method.into(),
+        params,
+        id: 1,
+    };
+    let resp = client.call(req).await?;
+    if let Some(err) = resp.error {
+        cli::print_error(&err.message);
+        std::process::exit(1);
+    }
+    let body = resp
+        .result
+        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+        .unwrap_or_else(|| "ok".into());
+    cli::print_ok(&body);
     Ok(())
 }
 

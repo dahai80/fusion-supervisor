@@ -51,6 +51,8 @@ pub enum Method {
     LeaseRenew,
     LeaseRelease,
     LeaseState,
+    // issue #202: operator force-revoke
+    LeaseRevoke,
 }
 
 pub fn parse_method(s: &str) -> Option<Method> {
@@ -73,6 +75,7 @@ pub fn parse_method(s: &str) -> Option<Method> {
         "lease.renew" => Some(Method::LeaseRenew),
         "lease.release" => Some(Method::LeaseRelease),
         "lease.state" => Some(Method::LeaseState),
+        "lease.revoke" => Some(Method::LeaseRevoke),
         _ => None,
     }
 }
@@ -132,6 +135,10 @@ mod tests {
         assert!(matches!(
             parse_method("lease.state"),
             Some(Method::LeaseState)
+        ));
+        assert!(matches!(
+            parse_method("lease.revoke"),
+            Some(Method::LeaseRevoke)
         ));
         assert!(parse_method("lease.nope").is_none());
     }

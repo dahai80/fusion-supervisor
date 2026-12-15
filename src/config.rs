@@ -67,6 +67,9 @@ pub struct Config {
     // lease.* RPC face + unified-memory watermark monitor in the daemon tick.
     #[serde(default)]
     pub lease: LeaseConfig,
+    // issue #200: deploy_id drift probe (disabled by default, per-service opt-in map)
+    #[serde(default)]
+    pub deploy_drift: DeployDriftConfig,
     // issue #145: systemd-managed service table (service name → systemd unit).
     // On VPS deployments systemd is the lifecycle authority — supervisor start/stop/restart
     // drives the unit via systemctl instead of start.sh (start.sh pidfiles do not work for
@@ -452,6 +455,44 @@ fn default_lease_budget_streak() -> u32 {
     2
 }
 
+// issue #200: per-service deploy_id drift detection. office-api 2026-12-14 incident: both
+// prod instances ran a stale build and nothing noticed because /healthz version never
+// changes. Services that stamp `deploy_id` (short SHA or "dev") on their health endpoint
+// can be pinned here; the daemon tick fetches the health endpoint and alerts on drift.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeployDriftConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    // service name → expected deploy source. Exactly one of `expected` (literal) or
+    // `stamp_file` (file containing the expected id, updated at deploy time).
+    #[serde(default)]
+    pub services: std::collections::HashMap<String, DeployDriftEntry>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeployDriftEntry {
+    #[serde(default)]
+    pub expected: Option<String>,
+    #[serde(default)]
+    pub stamp_file: Option<String>,
+}
+
+// issue #200: fail-closed validation — every configured service must set exactly one of
+// expected / stamp_file. Bad drift config refuses daemon start (same semantics as jobs).
+fn validate_deploy_drift(cfg: &DeployDriftConfig) -> Result<()> {
+    for (svc, entry) in &cfg.services {
+        anyhow::ensure!(
+            entry.expected.is_some() ^ entry.stamp_file.is_some(),
+            "deploy_drift service {svc} must set exactly one of expected / stamp_file"
+        );
+        anyhow::ensure!(
+            !svc.trim().is_empty(),
+            "deploy_drift service name must not be empty"
+        );
+    }
+    Ok(())
+}
+
 // issue #199: FUSION_SV_SOCKET env override for the daemon socket path (non-empty wins
 // over config; lets lease holders and multi-instance tests point at a different socket
 // without editing config.toml).
@@ -492,6 +533,7 @@ impl Default for Config {
             log_rotate_paths: default_log_rotate_paths(),
             registry_path: PathBuf::from("architecture/port-registry.yaml"),
             lease: LeaseConfig::default(),
+            deploy_drift: DeployDriftConfig::default(),
             systemd_units: HashMap::new(),
             compose: ComposeConfig::default(),
             metrics_addr: default_metrics_addr(),
@@ -602,6 +644,7 @@ impl Config {
             cfg.web_dir = None;
         }
         validate_jobs(&cfg.jobs)?;
+        validate_deploy_drift(&cfg.deploy_drift)?;
         // issue #12: tripwire numeric sanity — a zero window/consecutive would busy-loop or
         // alert on the first sample; fail-closed like the jobs validation.
         anyhow::ensure!(
@@ -895,5 +938,45 @@ mod tests {
             "/opt/homebrew/bin:/usr/local/bin"
         );
         assert_eq!(append_path_entries("", ""), "");
+    }
+
+    #[test]
+    fn test_issue200_deploy_drift_validation() {
+        use std::collections::HashMap;
+        let ok = DeployDriftConfig {
+            enabled: true,
+            services: HashMap::from([(
+                "fusion-office-api".to_string(),
+                DeployDriftEntry {
+                    expected: Some("abc123".into()),
+                    stamp_file: None,
+                },
+            )]),
+        };
+        assert!(validate_deploy_drift(&ok).is_ok());
+        // both set = ambiguous, fail-closed
+        let both = DeployDriftConfig {
+            enabled: true,
+            services: HashMap::from([(
+                "fusion-office-api".to_string(),
+                DeployDriftEntry {
+                    expected: Some("abc123".into()),
+                    stamp_file: Some("/tmp/x".into()),
+                },
+            )]),
+        };
+        assert!(validate_deploy_drift(&both).is_err());
+        // neither set = fail-closed
+        let none = DeployDriftConfig {
+            enabled: true,
+            services: HashMap::from([(
+                "fusion-office-api".to_string(),
+                DeployDriftEntry {
+                    expected: None,
+                    stamp_file: None,
+                },
+            )]),
+        };
+        assert!(validate_deploy_drift(&none).is_err());
     }
 }
