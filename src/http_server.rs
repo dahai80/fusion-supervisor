@@ -13,6 +13,7 @@
 //                                (issue #25; Authorization: Bearer / x-token)
 //   POST /api/v1/alerts/ingest   external alert ingestion (issue #139, token; event persisted +
 //                                optional webhook forward, dedup_key optional)
+//   POST /admin/api/dashboard/events  eval/quote DashboardEventV1 ingest (issue #209, token)
 //   GET  /admin/api/stream/dashboard   SSE DashboardEventV1 stream (issue #204/#206, token
 //                                when configured; loopback-only bind is the no-token boundary)
 //   GET  other paths             web console static files (web_dir config, issue #25)
@@ -23,7 +24,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::supervisor::SupervisorCore;
 
@@ -465,6 +466,42 @@ async fn route(
             }
             http_text("200 OK", "application/json", "{\"ok\":true}")
         }
+        // issue #209: producer ingestion is separate from alert ingestion. Preserve
+        // the producer's contract envelope; never infer or relabel event evidence.
+        ("POST", "/admin/api/dashboard/events") => {
+            if let Some(expected) = token
+                && expected != &req.token
+            {
+                return http_text(
+                    "401 Unauthorized",
+                    "application/json",
+                    "{\"error\":\"invalid token\"}",
+                );
+            }
+            let envelope = match parse_dashboard_event(&req.body) {
+                Ok(event) => event,
+                Err(e) => {
+                    tracing::warn!(err = %e, "dashboard event rejected");
+                    return http_text(
+                        "400 Bad Request",
+                        "application/json",
+                        &json!({"error": "invalid_dashboard_event", "message": e}).to_string(),
+                    );
+                }
+            };
+            let event_type = envelope["event_type"].as_str().unwrap_or("").to_string();
+            let source = envelope["source"].as_str().unwrap_or("").to_string();
+            {
+                let c = core.lock().await;
+                c.dash.publish_envelope(envelope);
+            }
+            tracing::info!(event_type, source, "dashboard event published");
+            http_text(
+                "200 OK",
+                "application/json",
+                &json!({"ok": true, "event_type": event_type, "source": source}).to_string(),
+            )
+        }
         // Orchestration ops (POST) and logs (GET): reuse UDS dispatch, same token semantics.
         (m, p) if p.starts_with("/api/v1/") => {
             // issue #202: slashed sub-paths map to dotted RPC methods
@@ -540,6 +577,168 @@ async fn route(
         },
         _ => http_text("404 Not Found", "text/plain", ""),
     }
+}
+
+fn parse_dashboard_event(body: &str) -> Result<Value, String> {
+    let envelope: Value =
+        serde_json::from_str(body).map_err(|e| format!("body must be JSON: {e}"))?;
+    let object = envelope
+        .as_object()
+        .ok_or_else(|| "dashboard event must be an object".to_string())?;
+    const KEYS: [&str; 5] = ["schema_version", "event_type", "ts", "source", "payload"];
+    for key in KEYS {
+        if !object.contains_key(key) {
+            return Err(format!("missing field: {key}"));
+        }
+    }
+    if let Some(extra) = object.keys().find(|key| !KEYS.contains(&key.as_str())) {
+        return Err(format!("unknown field: {extra}"));
+    }
+    if envelope["schema_version"] != "1.0.0" {
+        return Err("schema_version must be 1.0.0".into());
+    }
+    let event_type = envelope["event_type"]
+        .as_str()
+        .ok_or_else(|| "event_type must be a string".to_string())?;
+    match event_type {
+        "eval.verdict" | "quote.calibration" => {}
+        "lease.state" => return Err("lease.state is supervisor-owned".into()),
+        _ => return Err("unsupported event_type".into()),
+    }
+    let timestamp = envelope["ts"]
+        .as_str()
+        .ok_or_else(|| "ts must be an RFC3339 timestamp".to_string())?;
+    if !valid_rfc3339(timestamp) {
+        return Err("ts must be an RFC3339 timestamp".into());
+    }
+    let source = envelope["source"]
+        .as_str()
+        .map(str::trim)
+        .filter(|source| !source.is_empty())
+        .ok_or_else(|| "source must be non-empty".to_string())?;
+    match (event_type, source) {
+        ("eval.verdict", "fusion-eval" | "eval") => {}
+        ("quote.calibration", "cowork" | "fusion-cowork") => {}
+        _ => return Err("source is not allowed for event_type".into()),
+    }
+    let payload = envelope["payload"]
+        .as_object()
+        .ok_or_else(|| "payload must be an object".to_string())?;
+    match event_type {
+        "eval.verdict" => {
+            nonempty_string(payload, "adapter_id")?;
+            metric(payload, "pass_rate", 0.0, 1.0)?;
+            if payload["pass_rate"].as_f64() == Some(0.0) {
+                return Err("pass_rate=0 is not a valid publishable eval verdict".into());
+            }
+            metric(payload, "waste", 0.0, f64::MAX)?;
+            metric(payload, "p95_ms", 0.0, f64::MAX)?;
+        }
+        _ => {
+            metric(payload, "p80_anchor", 0.0, f64::MAX)?;
+            metric(payload, "kv_discount", 0.0, 1.0)?;
+            let complexity = payload
+                .get("complexity")
+                .and_then(Value::as_object)
+                .ok_or_else(|| "complexity must be an object".to_string())?;
+            for tier in ["low", "mid", "high"] {
+                let value = complexity
+                    .get(tier)
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| format!("complexity.{tier} must be a finite number"))?;
+                if !value.is_finite() || value <= 0.0 {
+                    return Err(format!("complexity.{tier} must be positive"));
+                }
+            }
+        }
+    }
+    Ok(envelope)
+}
+
+fn nonempty_string(payload: &serde_json::Map<String, Value>, field: &str) -> Result<(), String> {
+    if payload
+        .get(field)
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        Ok(())
+    } else {
+        Err(format!("{field} must be a non-empty string"))
+    }
+}
+
+fn metric(
+    payload: &serde_json::Map<String, Value>,
+    field: &str,
+    minimum: f64,
+    maximum: f64,
+) -> Result<(), String> {
+    let value = payload
+        .get(field)
+        .and_then(Value::as_f64)
+        .ok_or_else(|| format!("{field} must be a finite number"))?;
+    if value.is_finite() && (minimum..=maximum).contains(&value) {
+        Ok(())
+    } else {
+        Err(format!("{field} must be between {minimum} and {maximum}"))
+    }
+}
+
+fn valid_rfc3339(timestamp: &str) -> bool {
+    let bytes = timestamp.as_bytes();
+    let valid_prefix = bytes.len() >= 20
+        && bytes.get(4) == Some(&b'-')
+        && bytes.get(7) == Some(&b'-')
+        && matches!(bytes.get(10), Some(b'T' | b't'))
+        && bytes.get(13) == Some(&b':')
+        && bytes.get(16) == Some(&b':');
+    if !valid_prefix
+        || !bytes[..19]
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| matches!(index, 4 | 7 | 10 | 13 | 16) || byte.is_ascii_digit())
+    {
+        return false;
+    }
+    let zone = if let Some(fraction) = timestamp[19..].strip_prefix('.') {
+        if fraction.is_empty()
+            || !fraction
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .all(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+        &fraction[fraction.bytes().take_while(u8::is_ascii_digit).count()..]
+    } else {
+        &timestamp[19..]
+    };
+    let valid_zone = matches!(zone, "Z" | "z")
+        || (zone.len() == 6
+            && matches!(zone.as_bytes()[0], b'+' | b'-')
+            && zone.as_bytes()[3] == b':'
+            && zone[1..3].bytes().all(|b| b.is_ascii_digit())
+            && zone[4..].bytes().all(|b| b.is_ascii_digit()));
+    valid_zone && valid_calendar_time(timestamp)
+}
+
+fn valid_calendar_time(timestamp: &str) -> bool {
+    let number = |start: usize, end: usize| timestamp[start..end].parse::<u32>().unwrap_or(99);
+    let year = number(0, 4);
+    let month = number(5, 7);
+    let day = number(8, 10);
+    let hour = number(11, 13);
+    let minute = number(14, 16);
+    let second = number(17, 19);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    };
+    year >= 1 && (1..=month_days).contains(&day) && hour <= 23 && minute <= 59 && second <= 59
 }
 
 fn http_text(status: &str, content_type: &str, body: &str) -> String {
