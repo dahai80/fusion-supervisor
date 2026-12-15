@@ -7,8 +7,8 @@ doc_type: config-reference
 title: { zh: "fusion-supervisor 配置参考", en: "fusion-supervisor configuration reference" }
 audience: engineer
 status: draft
-version: 0.1.79
-updated: 2026-11-26
+version: 0.1.101
+updated: 2026-12-15
 owner: "@dahai"
 source_of_truth:
   - src/config.rs
@@ -34,6 +34,7 @@ overrides.
 | `FUSION_SV_CONFIG` | `~/.fusion-sv/config.toml` | daemon 主配置；文件不存在时全默认启动（WARN 日志）；默认路径缺失而 `/opt/fusion-sv/config.toml` 存在时采纳部署路径（CLI 与 daemon 配置分歧时 WARN 点名两路径） |
 | `FUSION_ROOT` | 无（回退 cwd） | 默认 `start.sh` 路径解析根 + 相对 `env_file` 解析根；实践上必设 |
 | `FUSION_SV_TOKEN` | 无 | 设置后 UDS/HTTP 编排操作需 token |
+| `FUSION_SV_DASHBOARD_TOKEN` | 无 | 仅保护 dashboard 摄入与 dashboard SSE；非空时优先于全局 token，不会启用 UDS/HTTP 编排认证；未设或空白时回退 `FUSION_SV_TOKEN` |
 | `RUST_LOG` | `info` | tracing 过滤（未设时默认 info，启动告警可见） |
 
 主配置路径不存在时 daemon 用默认值启动（WARN），不会失败；部署约定路径
