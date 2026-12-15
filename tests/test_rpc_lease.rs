@@ -21,10 +21,18 @@ fn one_def() -> Vec<ServiceDef> {
 }
 
 fn lease_cfg(enabled: bool) -> Config {
+    lease_cfg_tag(enabled, "main")
+}
+
+// issue #205 fix: cargo runs the tests in one process concurrently — a shared db path
+// keyed by (pid, enabled) made two enabled-lease tests collide on the SQLite lock
+// ("database is locked"). Each test passes a unique tag.
+fn lease_cfg_tag(enabled: bool, tag: &str) -> Config {
     let db_path = std::env::temp_dir().join(format!(
-        "fusion-sv-lease-{}-{}.db",
+        "fusion-sv-lease-{}-{}-{}.db",
         std::process::id(),
-        enabled as u8
+        enabled as u8,
+        tag
     ));
     Config {
         db_path,
@@ -185,7 +193,7 @@ async fn test_issue199_lease_rpc_acquire_renew_release_state() {
 
 #[tokio::test]
 async fn test_issue202_lease_rpc_operator_revoke() {
-    let cfg = lease_cfg(true);
+    let cfg = lease_cfg_tag(true, "revoke");
     let core = SupervisorCore::new(one_def(), cfg.clone()).unwrap();
     let sock = format!("/tmp/fusion-sv-lease-revoke-{}.sock", std::process::id());
     let _core = spawn_server(core, &sock).await;
