@@ -42,6 +42,10 @@ for the current version.
 - #99: web console Ops page — backup trigger, boot groups, boot-pin editor.
 
 ### Fixed
+- #220: UDS `UdsConnectFailed` and `UdsBadReply` now enter crash recovery with
+  the ordinary 3-failure gate, debounce, backoff, and crash cap. `BadPath` and
+  `BadStatus` remain non-restartable; real isolated-socket kill/wedge tests
+  prove `AutoRestart`, recovered health, and no healthy restart loop.
 - #155: fusion-site probe targets the module-plane health route
   `/shell/fusion-site/api/experience/health` — the module-mode build
   (basePath `/shell/fusion-site`, upstream fusion-site#151) intentionally

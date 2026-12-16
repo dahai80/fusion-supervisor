@@ -556,7 +556,7 @@ impl ServiceRunner {
             }
             return;
         }
-        // Genuine outage signals (ConnectionRefused/Timeout)
+        // Genuine outage signals (TCP connection failure, timeout, UDS failure, or process exit)
         // issue #79: manual states (Failed/Stopped) don't count; all others increment the consecutive-failure count,
         // reaching RESTART_FAIL_STREAK enters the restart flow.
         if !matches!(self.state, State::Failed | State::Stopped) {
@@ -1340,6 +1340,43 @@ mod tests {
         r.tick(1002, &s, &mut al).await.unwrap();
         assert!(matches!(r.state, State::Stopped));
         assert_eq!(r.policy.crash_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_issue220_uds_failures_restart_through_state_machine() {
+        for reason in [
+            UnhealthyReason::UdsConnectFailed,
+            UnhealthyReason::UdsBadReply,
+        ] {
+            let (calls, _, pf, sf) = harness(ProbeResult::Unhealthy { reason });
+            let mut r =
+                ServiceRunner::new(def(), "restart", pf, sf, RestartPolicy::new(300, 5, 30));
+            r.state = State::Healthy;
+            let s = store();
+            let mut al = Alerter::new(300, String::new());
+
+            r.tick(1000, &s, &mut al).await.unwrap();
+            assert!(matches!(r.state, State::Unhealthy));
+            assert!(calls.lock().unwrap().is_empty(), "first down must debounce");
+            assert!(r.restart_after.is_none());
+
+            r.tick(1002, &s, &mut al).await.unwrap();
+            assert!(
+                r.restart_after.is_none(),
+                "second failure must not schedule"
+            );
+            assert!(calls.lock().unwrap().is_empty());
+
+            r.tick(1004, &s, &mut al).await.unwrap();
+            assert_eq!(r.restart_after, Some(1005));
+            assert!(calls.lock().unwrap().is_empty(), "backoff must not exec");
+
+            r.tick(1005, &s, &mut al).await.unwrap();
+            r.complete_pending_exec(1005, &mut al).await;
+            assert!(matches!(r.state, State::Restarting));
+            assert_eq!(r.policy.crash_count(), 1);
+            assert_eq!(*calls.lock().unwrap(), vec!["restart".to_string()]);
+        }
     }
 
     #[tokio::test]
