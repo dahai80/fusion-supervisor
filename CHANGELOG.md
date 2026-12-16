@@ -41,6 +41,8 @@ for the current version.
 ### Added
 - #99: web console Ops page — backup trigger, boot groups, boot-pin editor.
 
+## v0.1.102
+
 ### Fixed
 - #220: UDS `UdsConnectFailed` and `UdsBadReply` now enter crash recovery with
   the ordinary 3-failure gate, debounce, backoff, and crash cap. `BadPath` and
