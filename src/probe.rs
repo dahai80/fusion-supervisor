@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 // Four probe kinds: HTTP GET / UDS ping / TCP port reachable / PidFile process alive. 2s timeout (aligned with fusion-cli).
-// Anti-storm: BadPath(404/405) = wrong path, no restart; only ConnectionRefused/Timeout enter the restart flow.
+// Anti-storm: BadPath/BadStatus = probe or application errors, no restart; transport death signals enter the restart flow.
 #[derive(Debug, Clone, Copy)]
 pub enum ProbeKind {
     Http,
@@ -105,6 +105,8 @@ impl UnhealthyReason {
             self,
             UnhealthyReason::ConnectionRefused
                 | UnhealthyReason::Timeout
+                | UnhealthyReason::UdsConnectFailed
+                | UnhealthyReason::UdsBadReply
                 | UnhealthyReason::ProcessExit
         )
     }
@@ -357,10 +359,12 @@ mod tests {
         // only these enter the restart flow
         assert!(UnhealthyReason::ConnectionRefused.restart_eligible());
         assert!(UnhealthyReason::Timeout.restart_eligible());
-        // BadPath never restarts (anti-storm)
+        assert!(UnhealthyReason::UdsConnectFailed.restart_eligible());
+        assert!(UnhealthyReason::UdsBadReply.restart_eligible());
+        assert!(UnhealthyReason::ProcessExit.restart_eligible());
+        // BadPath and BadStatus never restart (anti-storm)
         assert!(!UnhealthyReason::BadPath(404).restart_eligible());
         assert!(!UnhealthyReason::BadStatus(500).restart_eligible());
-        assert!(!UnhealthyReason::UdsConnectFailed.restart_eligible());
     }
 
     #[tokio::test]
