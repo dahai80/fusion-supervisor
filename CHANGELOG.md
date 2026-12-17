@@ -41,6 +41,20 @@ for the current version.
 ### Added
 - #99: web console Ops page — backup trigger, boot groups, boot-pin editor.
 
+## v0.1.103
+
+### Fixed
+- #223: single-service `up` is serialized — `prepare_up_one` reserves one
+  in-flight start slot per service and marks the runner `Starting` before the
+  off-lock exec. A second `up <svc>` while a start is running is rejected with
+  an explicit busy error instead of launching another `start.sh start`
+  (prod 2026-12-16: three overlapping `up fusion-mlx` each ran the script).
+  A genuine `down` that races an in-flight start keeps the operator's
+  `Stopped` intent — the late start result (success or failure) no longer
+  overrides it; an explicit later `up` supersedes the stop. Stale in-flight
+  entries (caller died between prepare and finish) expire after
+  `start_timeout_sec` + 60s instead of blocking the service forever.
+
 ## v0.1.102
 
 ### Fixed

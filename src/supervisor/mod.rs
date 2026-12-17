@@ -151,6 +151,11 @@ pub struct SupervisorCore {
     // issue #204/#206: DashboardEventV1 broadcast hub — lease lifecycle transitions are
     // published here and streamed by GET /admin/api/stream/dashboard (http_server).
     pub dash: crate::dashboard::DashHub,
+    // issue #223: single in-flight start reservation per service (svc → prepare unix-sec).
+    // Prevents overlapping `up <svc>` calls from launching concurrent start scripts while
+    // one exec runs outside the core lock; entries expire after start_timeout + slack so a
+    // caller that dies between prepare and finish cannot block the service forever.
+    start_in_flight: std::collections::HashMap<String, u64>,
 }
 
 impl SupervisorCore {
@@ -273,6 +278,7 @@ impl SupervisorCore {
             lease,
             drift_latched: std::collections::HashMap::new(),
             dash: crate::dashboard::DashHub::new(),
+            start_in_flight: std::collections::HashMap::new(),
         })
     }
 
@@ -369,6 +375,7 @@ impl SupervisorCore {
             lease,
             drift_latched: std::collections::HashMap::new(),
             dash: crate::dashboard::DashHub::new(),
+            start_in_flight: std::collections::HashMap::new(),
         }
     }
 
@@ -709,6 +716,22 @@ impl SupervisorCore {
             .find(|r| r.def.name == name)
             .map(|r| r.def.clone())
             .ok_or_else(|| anyhow::anyhow!("unknown service: {name}"))?;
+        // issue #223: reserve the single in-flight start slot before releasing the lock —
+        // a second `up` while one start exec is running off-lock must not launch another
+        // script (prod 2026-12-16: three overlapping `up fusion-mlx` each ran start.sh start).
+        // Entries expire after start_timeout + 60s slack so a caller that dies between
+        // prepare and finish cannot block the service forever.
+        if let Some(ts) = self.start_in_flight.get(&d.name) {
+            let ttl = self.cfg.start_timeout_sec.saturating_add(60);
+            if now_unix().saturating_sub(*ts) < ttl {
+                anyhow::bail!(
+                    "start already in flight: {} (wait for the active start to finish)",
+                    d.name
+                );
+            }
+            tracing::warn!(svc = %d.name, "stale in-flight start entry expired, allowing a new start");
+            self.start_in_flight.remove(&d.name);
+        }
         if !self.dep_gate_ok(&d.name).await {
             // Same as up_native: a dependency problem is not a crash, mark Stopped and skip
             if let Some(r) = self.runners.iter_mut().find(|r| r.def.name == name) {
@@ -751,6 +774,13 @@ impl SupervisorCore {
         // issue #125: per-service overlay applied last (same key overrides)
         env_overrides.extend(crate::env_map::overlay_env_for(&d.name));
         tracing::info!(svc = %d.name, repo = %d.repo_dir, env_n = env_overrides.len(), "start.sh start (single)");
+        // issue #223: mark Starting and register the in-flight slot BEFORE the off-lock exec —
+        // otherwise ticks treat the active requested start as an operator-stopped stale listener
+        // ("probe passed but service is Stopped ... keep Stopped") and later ups double-launch.
+        if let Some(r) = self.runners.iter_mut().find(|r| r.def.name == name) {
+            r.state = runner::State::Starting;
+        }
+        self.start_in_flight.insert(d.name.clone(), now_unix());
         Ok(Some(StartJob {
             service: d.name.clone(),
             verb: "start",
@@ -762,6 +792,8 @@ impl SupervisorCore {
 
     // Phase 3 (under lock): apply the exec result to the state machine.
     pub async fn finish_up_one(&mut self, name: &str, res: Result<()>) -> Result<()> {
+        // issue #223: release the in-flight slot first — the start is no longer running off-lock
+        self.start_in_flight.remove(name);
         let r = self
             .runners
             .iter_mut()
@@ -769,6 +801,19 @@ impl SupervisorCore {
             .ok_or_else(|| anyhow::anyhow!("unknown service: {name}"))?;
         match res {
             Ok(()) => {
+                // issue #223: a genuine down that raced the in-flight start keeps the operator's
+                // Stopped intent — the late start result must not silently override the down.
+                // An explicit later up supersedes it via a fresh prepare_up_one.
+                if matches!(r.state, runner::State::Stopped) {
+                    tracing::info!(
+                        svc = %name,
+                        "down completed during the in-flight start, keeping Stopped (operator intent)"
+                    );
+                    r.restart_after = None;
+                    r.start_retry = false;
+                    r.start_fail_streak = 0;
+                    return Ok(());
+                }
                 r.state = runner::State::Starting;
                 // On successful start clear leftover restart schedule / circuit counters — without
                 // clearing, a restart_after left by a prior start-fail/crash flow would
@@ -783,6 +828,12 @@ impl SupervisorCore {
             }
             Err(e) => {
                 tracing::warn!(svc = %name, err = %e, "start fail (exec returned outside the lock)");
+                // issue #223: a down that raced the failed start keeps Stopped — no retry schedule
+                // for an operator-stopped service (the operator said stop; the start lost the race)
+                if matches!(r.state, runner::State::Stopped) {
+                    tracing::info!(svc = %name, "down completed during the in-flight start, keeping Stopped despite start failure");
+                    return Err(e);
+                }
                 // issue #90: same as up_native — schedule a backoff retry instead of terminal Failed
                 r.mark_start_failed(&e.to_string(), now_unix());
                 Err(e)
@@ -3278,6 +3329,141 @@ mod tests {
             "already healthy should skip start"
         );
         assert!(matches!(core.runners[0].state, runner::State::Healthy));
+    }
+
+    // issue #223: a second up while one start is already in flight must not launch another script —
+    // prepare reserves the slot, marks Starting before the off-lock exec, and finish releases the slot.
+    #[tokio::test]
+    async fn test_issue223_concurrent_up_rejected_and_cleared_on_finish() {
+        let _ck = crate::env_map::tests::EnvGuard::set("FUSION_CLIENT_KEY", "ck-223");
+        let defs = vec![def("fusion-rag", Layer::App, 11436)];
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_p = calls.clone();
+        let mut core = SupervisorCore::new_with_fns(
+            defs,
+            fake_cfg(),
+            |_| ProbeResult::Unhealthy {
+                reason: crate::probe::UnhealthyReason::ConnectionRefused,
+            },
+            move |svc, cmd, _env| {
+                calls_p.lock().unwrap().push(format!("{svc}/{cmd}"));
+                Ok(())
+            },
+        );
+        let _job = core.prepare_up_one("fusion-rag").await.unwrap().unwrap();
+        assert!(
+            matches!(core.runners[0].state, runner::State::Starting),
+            "prepare_up_one must mark Starting before the off-lock exec (issue #223)"
+        );
+        let err = match core.prepare_up_one("fusion-rag").await {
+            Ok(_) => panic!("second up while a start is in flight must be rejected"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("in flight"), "{err}");
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "the rejected second up must not launch another script"
+        );
+        core.finish_up_one("fusion-rag", Ok(())).await.unwrap();
+        assert!(
+            matches!(core.runners[0].state, runner::State::Starting),
+            "successful start keeps the normal post-start state"
+        );
+        assert!(
+            core.prepare_up_one("fusion-rag").await.unwrap().is_some(),
+            "after the in-flight start finishes, a later up must be allowed again"
+        );
+    }
+
+    // issue #223: a genuine down racing an in-flight start must keep the operator's Stopped intent —
+    // the later start result must not silently override the down.
+    #[tokio::test]
+    async fn test_issue223_down_racing_inflight_start_keeps_stopped() {
+        let _ck = crate::env_map::tests::EnvGuard::set("FUSION_CLIENT_KEY", "ck-223");
+        let defs = vec![def("fusion-rag", Layer::App, 11436)];
+        let mut core = SupervisorCore::new_with_fns(
+            defs,
+            fake_cfg(),
+            |_| ProbeResult::Unhealthy {
+                reason: crate::probe::UnhealthyReason::ConnectionRefused,
+            },
+            |_, _, _| Ok(()),
+        );
+        let _job = core.prepare_up_one("fusion-rag").await.unwrap().unwrap();
+        core.finish_down_one("fusion-rag", Ok(())).await.unwrap();
+        core.finish_up_one("fusion-rag", Ok(())).await.unwrap();
+        assert!(
+            matches!(core.runners[0].state, runner::State::Stopped),
+            "a completed down during an in-flight start must keep Stopped (issue #223)"
+        );
+        assert!(
+            core.prepare_up_one("fusion-rag").await.unwrap().is_some(),
+            "an explicit later up supersedes the stop intent"
+        );
+    }
+
+    // issue #223: a failed start after a racing down must not reschedule retries or flip out of Stopped;
+    // without a racing down, the existing #90 start-failure retry behavior is unchanged.
+    #[tokio::test]
+    async fn test_issue223_failed_start_interacts_with_down() {
+        let _ck = crate::env_map::tests::EnvGuard::set("FUSION_CLIENT_KEY", "ck-223");
+        let defs = vec![def("fusion-rag", Layer::App, 11436)];
+        let mut core = SupervisorCore::new_with_fns(
+            defs,
+            fake_cfg(),
+            |_| ProbeResult::Unhealthy {
+                reason: crate::probe::UnhealthyReason::ConnectionRefused,
+            },
+            |_, _, _| Ok(()),
+        );
+        // Failed start with no racing down: existing #90 behavior — Unhealthy + scheduled retry
+        let _job = core.prepare_up_one("fusion-rag").await.unwrap().unwrap();
+        core.finish_up_one("fusion-rag", Err(anyhow::anyhow!("exit code=1: boom")))
+            .await
+            .unwrap_err();
+        assert!(matches!(core.runners[0].state, runner::State::Unhealthy));
+        assert!(core.runners[0].start_retry);
+        assert!(core.runners[0].restart_after.is_some());
+        // A racing down then resets the flow (mark_stopped semantics)
+        core.finish_down_one("fusion-rag", Ok(())).await.unwrap();
+        assert!(matches!(core.runners[0].state, runner::State::Stopped));
+        // In-flight start that fails after the down: keep Stopped, no new schedule
+        let _job2 = core.prepare_up_one("fusion-rag").await.unwrap().unwrap();
+        assert!(matches!(core.runners[0].state, runner::State::Starting));
+        core.finish_down_one("fusion-rag", Ok(())).await.unwrap();
+        core.finish_up_one("fusion-rag", Err(anyhow::anyhow!("exit code=1: boom")))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(core.runners[0].state, runner::State::Stopped),
+            "a failed in-flight start must not flip out of the operator's Stopped (issue #223)"
+        );
+        assert!(
+            core.runners[0].restart_after.is_none() && !core.runners[0].start_retry,
+            "no retry may be scheduled for an operator-stopped service"
+        );
+    }
+
+    // issue #223: a stale in-flight entry (caller died between prepare and finish) expires
+    // after the start timeout instead of blocking the service forever.
+    #[tokio::test]
+    async fn test_issue223_stale_inflight_entry_expires() {
+        let _ck = crate::env_map::tests::EnvGuard::set("FUSION_CLIENT_KEY", "ck-223");
+        let defs = vec![def("fusion-rag", Layer::App, 11436)];
+        let mut core = SupervisorCore::new_with_fns(
+            defs,
+            fake_cfg(),
+            |_| ProbeResult::Unhealthy {
+                reason: crate::probe::UnhealthyReason::ConnectionRefused,
+            },
+            |_, _, _| Ok(()),
+        );
+        core.start_in_flight
+            .insert("fusion-rag".to_string(), now_unix().saturating_sub(100_000));
+        assert!(
+            core.prepare_up_one("fusion-rag").await.unwrap().is_some(),
+            "a stale in-flight entry must not block a new start forever"
+        );
     }
 
     // issue #31: supervise: false entries get no runner — up/down/tick/status all skip them
