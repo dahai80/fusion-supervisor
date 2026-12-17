@@ -37,7 +37,7 @@ fusion-sv status          # list all services + containers + state (native + com
 fusion-sv top             # live status table, 1s refresh
 fusion-sv up              # start all (compose sidecar → native layer order → compose business)
 fusion-sv down            # stop all (compose down → native reverse layer order)
-fusion-sv up <svc>        # start ONE service (issue #31) — probe-skips when already Healthy (idempotent; issue #195 CLI facade flags map here)
+fusion-sv up <svc>        # start ONE service (issue #31) — probe-skips when already Healthy; serialized (issue #223): a second up while one start is running is rejected instead of double-launching
 fusion-sv down <svc>      # stop ONE service (issue #31) — records ManualStop, stays down (down-sticky #149)
 fusion-sv restart <svc>   # restart one native service (resets Failed state)
 fusion-sv logs <svc>      # tail last 50 lines (compose container logs OR native start.sh log)
