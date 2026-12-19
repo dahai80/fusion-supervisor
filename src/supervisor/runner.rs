@@ -4,6 +4,7 @@ use crate::probe::ProbeResult;
 use crate::store::HistoryStore;
 use crate::supervisor::policy::RestartPolicy;
 use anyhow::Result;
+use std::sync::Arc;
 
 pub type ProbeFn = std::sync::Arc<dyn Fn() -> ProbeResult + Send + Sync>;
 pub type StartFn = std::sync::Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
@@ -28,7 +29,16 @@ pub(crate) fn run_start_verbs(f: &StartFn, is_restart: bool) -> Result<()> {
 pub enum ExecOutcome {
     Ran(Result<()>),
     Adopted,
+    // issue #225: an operator start.sh appeared after the due tick's gate but before the off-lock
+    // exec. Never run the supervisor's competing restart (env_n=0 would clobber the operator's
+    // inline env and double-spawn during slow teardown); finish re-probes and adopts when the
+    // operator's instance is ready, otherwise keeps the pending restart for a later tick.
+    OperatorOwned,
 }
+
+// issue #225: operator-lifecycle recheck hook — production = start_sh_process_alive (pgrep/lsof),
+// tests inject a closure. Runs off the core lock immediately before the deferred restart exec.
+pub type OperatorRaceFn = Arc<dyn Fn() -> bool + Send + Sync>;
 
 // issue #47: config-fatal exit code (sysexits.h EX_CONFIG). fusion-gateway contract:
 // 78 = config is broken and self-healing failed (restart cannot help, needs manual config fix), other exit codes = ordinary crash.
@@ -316,6 +326,9 @@ pub struct ServiceRunner {
     stale_pid_active: bool,
     // issue #183: dependency-outage relief — "local postgres unreachable" check (see PgDownFn).
     pub(crate) pg_down_fn: PgDownFn,
+    // issue #225: operator-lifecycle recheck hook — collected by collect_pending_execs and run
+    // off the core lock right before the deferred restart exec (see ExecOutcome::OperatorOwned).
+    pub(crate) operator_race_fn: OperatorRaceFn,
 }
 
 impl ServiceRunner {
@@ -326,6 +339,7 @@ impl ServiceRunner {
         start_fn: impl Fn(&str) -> Result<()> + Send + Sync + 'static,
         policy: RestartPolicy,
     ) -> Self {
+        let operator_repo = def.repo_dir.clone();
         Self {
             def,
             state: State::Stopped,
@@ -354,12 +368,15 @@ impl ServiceRunner {
             // issue #183: disabled by default (tests keep deterministic behavior); the
             // production constructor overrides with the real 5432 reachability probe
             pg_down_fn: std::sync::Arc::new(|| false),
+            // issue #225: real operator detection by default (pgrep/lsof, read-only) — tests
+            // override with a fake repo_dir (never matched) or an injected closure
+            operator_race_fn: std::sync::Arc::new(move || start_sh_process_alive(&operator_repo)),
         }
     }
 
     // issue #183: true when this service hard-depends on local postgres AND postgres is
     // unreachable right now. Drives both relief gates (due-branch + mark_start_failed).
-    fn pg_dep_down(&self) -> bool {
+    pub(crate) fn pg_dep_down(&self) -> bool {
         crate::dep_map::native_pg_dep(&self.def.name) && (self.pg_down_fn)()
     }
 
@@ -631,7 +648,7 @@ impl ServiceRunner {
                         // inline env overrides are silently dropped. Keep restart_after (recheck next tick),
                         // no crash recorded — an operator action is not a crash. If the probe recovers after the script
                         // exits, it self-heals; if still down, the next round restarts normally.
-                        if start_sh_process_alive(&self.def.repo_dir) {
+                        if (self.operator_race_fn)() {
                             if !self.operator_race_notified {
                                 self.operator_race_notified = true;
                                 tracing::warn!(
