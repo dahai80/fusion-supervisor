@@ -41,6 +41,22 @@ for the current version.
 ### Added
 - #99: web console Ops page — backup trigger, boot groups, boot-pin editor.
 
+## v0.1.104
+
+### Fixed
+- #225: the tick crash-recovery exec re-checks operator `start.sh` activity
+  immediately before the off-lock restart, not only on the earlier unhealthy
+  tick's #86 gate. An operator `start.sh restart` that begins in the window
+  between the due tick and the deferred exec now owns the stop/start window:
+  the supervisor skips its competing restart (whose `env_n=0` snapshot would
+  clobber the operator's inline env and double-spawn during slow teardown),
+  re-probes, and adopts the operator's instance when it answers; while the
+  operator's instance is still down the pending restart is kept for a later
+  tick with no crash/start-fail counters burned. The #86 due-branch gate now
+  runs through the same injectable operator-detection closure the off-lock
+  recheck uses, so a long operator teardown (past the script's hard shutdown
+  timeout) defers every due tick until the operator window closes.
+
 ## v0.1.103
 
 ### Fixed

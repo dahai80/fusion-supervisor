@@ -1387,7 +1387,13 @@ impl SupervisorCore {
     // The caller runs them concurrently outside the core lock via run_pending_execs, then settles results via finish_pending_execs.
     pub fn collect_pending_execs(
         &mut self,
-    ) -> Vec<(String, bool, runner::StartFn, runner::ProbeFn)> {
+    ) -> Vec<(
+        String,
+        bool,
+        runner::StartFn,
+        runner::ProbeFn,
+        runner::OperatorRaceFn,
+    )> {
         let mut out = Vec::new();
         for r in &mut self.runners {
             if let Some(is_restart) = r.take_pending_exec() {
@@ -1397,6 +1403,7 @@ impl SupervisorCore {
                     is_restart,
                     r.start_fn_clone(),
                     r.probe_fn_clone(),
+                    r.operator_race_fn.clone(),
                 ));
             }
         }
@@ -1413,11 +1420,21 @@ impl SupervisorCore {
     // issue #124: probe before exec — an operator's manual start.sh restart may have already brought the service up
     // (the #86 gate let it through during the slow-start window); starting again means two processes fighting over the port (caller gets 502).
     // Already Healthy → adopt the external instance, skip exec.
+    // issue #225: re-check operator lifecycle activity immediately before the exec — the due tick's #86
+    // gate ran seconds earlier; an operator start.sh restart that began in the window would otherwise get
+    // a competing supervisor restart with env_n=0 (clobbering inline env, double-spawning during slow teardown).
+    // Operator-owned → skip the exec; finish re-probes and adopts when ready.
     pub async fn run_pending_execs(
-        execs: Vec<(String, bool, runner::StartFn, runner::ProbeFn)>,
+        execs: Vec<(
+            String,
+            bool,
+            runner::StartFn,
+            runner::ProbeFn,
+            runner::OperatorRaceFn,
+        )>,
     ) -> Vec<(String, runner::ExecOutcome)> {
         let mut set = tokio::task::JoinSet::new();
-        for (name, is_restart, f, probe) in execs {
+        for (name, is_restart, f, probe, operator_alive) in execs {
             set.spawn_blocking(move || {
                 // Panic isolation — if a start closure panic bubbles up as a JoinError, the service name is lost
                 // and exec_in_flight can never be cleared → supervision of that service halts permanently (tick early-returns).
@@ -1425,6 +1442,13 @@ impl SupervisorCore {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if matches!(probe(), crate::probe::ProbeResult::Healthy { .. }) {
                         return (name.clone(), runner::ExecOutcome::Adopted);
+                    }
+                    if operator_alive() {
+                        tracing::warn!(
+                            svc = %name,
+                            "operator start.sh appeared before the off-lock restart exec, supervisor exec skipped (operator owns the stop/start window)"
+                        );
+                        return (name.clone(), runner::ExecOutcome::OperatorOwned);
                     }
                     let res = runner::run_start_verbs(&f, is_restart);
                     (name.clone(), runner::ExecOutcome::Ran(res))
@@ -1473,6 +1497,61 @@ impl SupervisorCore {
                 match outcome {
                     runner::ExecOutcome::Adopted => {
                         r.apply_adopted(now_ts, &mut self.alerter).await
+                    }
+                    runner::ExecOutcome::OperatorOwned => {
+                        // issue #225: the operator's start.sh owns the stop/start window. Re-probe:
+                        // ready → adopt the operator's instance; still down (slow teardown past the
+                        // script's hard shutdown timeout, or the second start has not bound yet) → keep
+                        // the pending restart for a later tick, burn no crash/start-fail counters.
+                        r.exec_in_flight = false;
+                        match r.probe_once() {
+                            crate::probe::ProbeResult::Healthy { latency_ms } => {
+                                if let Err(e) = self
+                                    .store
+                                    .record_health(&name, "Healthy", latency_ms, now_ts, "native")
+                                {
+                                    tracing::warn!(svc = %name, err = %e, "operator-adopt health row persist failed");
+                                }
+                                r.apply_adopted(now_ts, &mut self.alerter).await;
+                            }
+                            other => {
+                                let latency = match other {
+                                    crate::probe::ProbeResult::Unhealthy { .. } => 0,
+                                    crate::probe::ProbeResult::Healthy { latency_ms } => latency_ms,
+                                };
+                                if let Err(e) = self.store.record_health(
+                                    &name,
+                                    "Unhealthy",
+                                    latency,
+                                    now_ts,
+                                    "native",
+                                ) {
+                                    tracing::warn!(svc = %name, err = %e, "operator-owned health row persist failed");
+                                }
+                                if r.pg_dep_down() {
+                                    r.restart_after =
+                                        Some(now_ts + crate::dep_map::PG_DEP_RETRY_SEC);
+                                } else {
+                                    // Due immediately — the next tick re-runs the #86 gate, deferring
+                                    // while the operator is still active (slow teardown can exceed the
+                                    // script's hard shutdown timeout; the second start path is covered too).
+                                    r.restart_after = Some(now_ts);
+                                }
+                                // Restore the pre-due state: the due branch only re-checks the operator
+                                // gate for Unhealthy; a Restarting marker here would burn crash quota on
+                                // the next tick even though no restart attempt happened. No counters moved.
+                                if r.start_retry {
+                                    // #90 start-retry flow: the next due tick bumps start_fail_streak,
+                                    // so cancel the due → the None arm re-schedules the escalated delay.
+                                    r.restart_after = None;
+                                }
+                                r.state = runner::State::Unhealthy;
+                                tracing::info!(
+                                    svc = %name,
+                                    "operator-owned restart window: service not ready yet, pending restart kept (no crash accounting)"
+                                );
+                            }
+                        }
                     }
                     runner::ExecOutcome::Ran(res) => {
                         r.apply_exec_result(now_ts, &mut self.alerter, res).await
@@ -3463,6 +3542,140 @@ mod tests {
         assert!(
             core.prepare_up_one("fusion-rag").await.unwrap().is_some(),
             "a stale in-flight entry must not block a new start forever"
+        );
+    }
+
+    // issue #225: the operator's start.sh restart appears after the due tick's #86 gate but before
+    // the off-lock exec — the supervisor must not run a competing restart (env_n=0 would clobber the
+    // operator's inline env). The operator's second start becomes Healthy → adopted, no exec at all.
+    #[tokio::test]
+    async fn test_issue225_operator_before_deferred_exec_adopts_no_exec() {
+        let probe_cell: Arc<Mutex<ProbeResult>> = Arc::new(Mutex::new(ProbeResult::Unhealthy {
+            reason: crate::probe::UnhealthyReason::ConnectionRefused,
+        }));
+        let pc = probe_cell.clone();
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_p = calls.clone();
+        let operator_flag: Arc<std::sync::atomic::AtomicBool> =
+            Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let of = operator_flag.clone();
+        let mut core = SupervisorCore::new_with_fns(
+            vec![def("fusion-rag", Layer::App, 11436)],
+            fake_cfg(),
+            move |_: &ProbeSpec| pc.lock().unwrap().clone(),
+            move |svc, cmd, _env| {
+                calls_p.lock().unwrap().push(format!("{svc}/{cmd}"));
+                Ok(())
+            },
+        );
+        core.runners[0].def.repo_dir = "test-no-such-repo-225".into();
+        core.runners[0].operator_race_fn =
+            Arc::new(move || of.load(std::sync::atomic::Ordering::SeqCst));
+        core.runners[0].state = runner::State::Unhealthy;
+        core.runners[0].fail_streak = 2;
+        core.drive(1000).await; // schedule restart_after, no operator yet
+        assert!(core.runners[0].restart_after.is_some());
+        // Operator start.sh restart begins inside the stop/start window; the port stays down
+        // through the long teardown (past the script's hard shutdown timeout) and the second start.
+        operator_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        core.drive(1001).await; // due — operator recheck must skip the competing exec
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "supervisor must not run a competing restart while the operator owns the window: {:?}",
+            calls.lock().unwrap()
+        );
+        assert!(
+            !core.runners[0].exec_in_flight,
+            "in-flight gate must be released after the operator-owned deferral"
+        );
+        assert!(
+            matches!(
+                core.runners[0].state,
+                runner::State::Unhealthy | runner::State::Restarting
+            ),
+            "no adoption while the operator's instance is still down"
+        );
+        assert!(
+            core.runners[0].restart_after.is_some(),
+            "the pending restart must survive for a later tick"
+        );
+        // The operator's second start is now answering → a later tick adopts it, never execs.
+        *probe_cell.lock().unwrap() = ProbeResult::Healthy { latency_ms: 4 };
+        core.drive(1002).await;
+        assert!(matches!(core.runners[0].state, runner::State::Healthy));
+        assert!(core.runners[0].restart_after.is_none());
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "adopting the operator's instance must never exec: {:?}",
+            calls.lock().unwrap()
+        );
+    }
+
+    // issue #225: operator activity stops after a slow teardown (the old process outlives the script's
+    // hard shutdown timeout) — the deferral must not burn crash/start-fail counters or mark Failed;
+    // once the operator's window closes without the service coming back, the normal restart flow resumes.
+    #[tokio::test]
+    async fn test_issue225_slow_teardown_defers_without_cap_burn_then_recovers() {
+        let probe_cell: Arc<Mutex<ProbeResult>> = Arc::new(Mutex::new(ProbeResult::Unhealthy {
+            reason: crate::probe::UnhealthyReason::ConnectionRefused,
+        }));
+        let pc = probe_cell.clone();
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_p = calls.clone();
+        let operator_flag: Arc<std::sync::atomic::AtomicBool> =
+            Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let of = operator_flag.clone();
+        let mut core = SupervisorCore::new_with_fns(
+            vec![def("fusion-rag", Layer::App, 11436)],
+            fake_cfg(),
+            move |_: &ProbeSpec| pc.lock().unwrap().clone(),
+            move |svc, cmd, _env| {
+                calls_p.lock().unwrap().push(format!("{svc}/{cmd}"));
+                Ok(())
+            },
+        );
+        core.runners[0].def.repo_dir = "test-no-such-repo-225".into();
+        core.runners[0].operator_race_fn =
+            Arc::new(move || of.load(std::sync::atomic::Ordering::SeqCst));
+        core.runners[0].state = runner::State::Unhealthy;
+        core.runners[0].fail_streak = 2;
+        core.drive(1000).await;
+        assert!(core.runners[0].restart_after.is_some());
+        operator_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Long operator teardown: many ticks while the operator script is alive — zero supervisor execs.
+        for ts in 1001..1010 {
+            core.drive(ts).await;
+            assert!(
+                calls.lock().unwrap().is_empty(),
+                "tick {ts}: supervisor exec must stay skipped during the operator window: {:?}",
+                calls.lock().unwrap()
+            );
+            assert!(
+                !matches!(core.runners[0].state, runner::State::Failed),
+                "tick {ts}: the operator window must not burn the crash cap"
+            );
+        }
+        assert!(
+            core.runners[0].start_fail_streak == 0,
+            "operator-owned deferral must not consume the start-fail cap"
+        );
+        // Operator window closes but the service never came back (failed second start) — the next
+        // due tick runs the normal crash-restart flow exactly once.
+        operator_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        core.drive(1011).await;
+        let got: Vec<String> = calls.lock().unwrap().clone();
+        assert_eq!(
+            got,
+            vec!["fusion-rag/restart"],
+            "after the operator window closes, the pending restart resumes the normal restart flow"
+        );
+        assert!(
+            matches!(
+                core.runners[0].state,
+                runner::State::Restarting | runner::State::Starting
+            ),
+            "normal restart flow state after the operator window: {:?}",
+            core.runners[0].state
         );
     }
 
