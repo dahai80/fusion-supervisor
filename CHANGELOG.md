@@ -41,6 +41,33 @@ for the current version.
 ### Added
 - #99: web console Ops page — backup trigger, boot groups, boot-pin editor.
 
+## v0.1.105
+
+### Fixed
+- #227: fleet-wide `up` no longer hangs behind a foreground start script.
+  `exec_bash_script` blocks on `child.wait()` and a `start.sh` that `exec`s
+  the server (e.g. `ai-ads-videobuilder`'s `exec python -m ads_vb.cli serve`)
+  never returns, so the fleet up loop held the core mutex for the life of the
+  process. Start execs now run on the blocking pool so the start timeout
+  actually cancels the await; on timeout the supervisor re-probes the
+  registered port — a healthy listener means the foreground script left a
+  live server and it is adopted as a successful start (never killed, never
+  retried), an unreachable port degrades to the bounded start-fail retry
+  flow. `StartJob` start-class jobs carry the same probe-on-timeout adopt
+  semantics. Process-group and log-routing behavior unchanged.
+- #228: stop paths now carry the same shell-registration env and per-service
+  overlay (`~/.fusion-sv/env/<svc>.env`) as start paths. Previously stop
+  execs passed an empty env, so a role-selecting overlay such as
+  `FUSION_MULTINODE_ROLE=agent` for `fusion-multi-node-agent` was dropped,
+  the stop script defaulted to the master role, and the supervisor stopped
+  the wrong instance. Fleet down, single-service down, restart's stop phase,
+  rollout stop re-issues, and stop-and-verify re-issues all resolve the env
+  fresh at exec time; `strip_env_for` still strips last inside exec and
+  values never reach logs.
+- Test stability: `test_issue96_restart_stops_then_starts` and
+  `test_issue179_stdout_captured_to_out_log` now hold the env lock — parallel
+  HOME-redirecting tests made their HOME-derived path reads flake.
+
 ## v0.1.104
 
 ### Fixed
