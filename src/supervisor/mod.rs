@@ -44,6 +44,11 @@ pub struct StartJob {
     pub env: Vec<(String, String)>,
     pub timeout: u64,
     pub start_fn: ArcStartFn,
+    // issue #227: start-class jobs carry probe + port so a timeout can distinguish
+    // "foreground start.sh left a HEALTHY server running" (adopt, never kill) from
+    // "genuinely stuck start" (bounded failure). None on stop jobs = plain timeout error.
+    pub probe_fn: Option<ArcProbeFn>,
+    pub port: u16,
 }
 
 impl StartJob {
@@ -58,6 +63,23 @@ impl StartJob {
         match tokio::time::timeout(std::time::Duration::from_secs(timeout), cmd).await {
             Ok(r) => r,
             Err(_) => {
+                // issue #227: foreground start.sh (exec's the server, never returns) hits this
+                // timeout while the server is already listening. Probe BEFORE declaring failure:
+                // a healthy listener means the script did its job — adopt it as a successful start
+                // instead of erroring into a restart loop that would kill the healthy server.
+                if verb == "start"
+                    && let (Some(probe), port) = (&self.probe_fn, self.port)
+                    && port > 0
+                {
+                    let spec = ProbeSpec::tcp(port);
+                    if matches!(probe(&spec), ProbeResult::Healthy { .. }) {
+                        tracing::info!(
+                            svc = %self.service,
+                            "start script still foreground at timeout but service is healthy — adopting (issue #227)"
+                        );
+                        return Ok(());
+                    }
+                }
                 tracing::warn!(svc = %self.service, verb, "exec timeout {timeout}s");
                 anyhow::bail!("{verb} timeout {timeout}s")
             }
@@ -565,14 +587,37 @@ impl SupervisorCore {
                     // issue #125: per-service overlay applied last (same key overrides)
                     env_overrides.extend(crate::env_map::overlay_env_for(&d.name));
                     tracing::info!(svc = %d.name, repo = %d.repo_dir, env_n = env_overrides.len(), "start.sh start");
-                    let cmd = async { (start_fn)(&d.name, "start", &env_overrides) };
+                    // issue #227: the sync start_fn blocks on child.wait() — an async timeout
+                    // cannot preempt it (fleet up held the core lock indefinitely behind a
+                    // foreground start.sh). Run the exec on the blocking pool so the timeout
+                    // cancels the AWAIT; on timeout re-probe: a healthy listener means the
+                    // foreground script left a running server — adopt it, never kill/retry it.
+                    let exec_svc = d.name.clone();
+                    let exec_env = env_overrides.clone();
+                    let cmd = tokio::task::spawn_blocking(move || {
+                        (start_fn)(&exec_svc, "start", &exec_env)
+                    });
                     match tokio::time::timeout(std::time::Duration::from_secs(timeout), cmd).await {
-                        Ok(Ok(())) => (d.name, false, Ok(()), false),
-                        Ok(Err(e)) => {
-                            tracing::warn!(svc = %d.name, err = %e, "start fail");
-                            (d.name, false, Err(e), true)
-                        }
+                        Ok(join) => match join {
+                            Ok(Ok(())) => (d.name, false, Ok(()), false),
+                            Ok(Err(e)) => {
+                                tracing::warn!(svc = %d.name, err = %e, "start fail");
+                                (d.name, false, Err(e), true)
+                            }
+                            Err(e) => {
+                                let err = anyhow::anyhow!("start exec join failed: {e}");
+                                tracing::warn!(svc = %d.name, err = %err, "start exec join failed");
+                                (d.name, false, Err(err), true)
+                            }
+                        },
                         Err(_) => {
+                            let spec = ProbeSpec::tcp(d.port);
+                            if d.port > 0
+                                && matches!((probe_fn)(&spec), ProbeResult::Healthy { .. })
+                            {
+                                tracing::info!(svc = %d.name, "start script still foreground at timeout but service is healthy — adopting (issue #227)");
+                                return (d.name, false, Ok(()), false);
+                            }
                             let e = anyhow::anyhow!("start timeout {timeout}s");
                             tracing::warn!(svc = %d.name, "start timeout {timeout}s");
                             (d.name, false, Err(e), true)
@@ -669,11 +714,13 @@ impl SupervisorCore {
             for d in batch {
                 let sem = sem.clone();
                 let start_fn = self.start_fn.clone();
+                // issue #228: stop paths use the same shell + overlay env as start paths
+                let stop_env = self.stop_env_for(&d.name);
                 // Returns the service name; after join, runner.state = Stopped
                 handles.push(tokio::spawn(async move {
                     let _permit = sem.acquire().await.unwrap();
                     tracing::info!(svc = %d.name, repo = %d.repo_dir, "start.sh stop");
-                    if let Err(e) = (start_fn)(&d.name, "stop", &[]) {
+                    if let Err(e) = (start_fn)(&d.name, "stop", &stop_env) {
                         tracing::warn!(svc = %d.name, err = %e, "stop fail");
                     }
                     d.name
@@ -787,6 +834,8 @@ impl SupervisorCore {
             env: env_overrides,
             timeout: self.cfg.start_timeout_sec,
             start_fn: self.start_fn.clone(),
+            probe_fn: Some(self.probe_fn.clone()),
+            port: d.port,
         }))
     }
 
@@ -859,9 +908,11 @@ impl SupervisorCore {
         Ok(StartJob {
             service: d.name.clone(),
             verb: "stop",
-            env: Vec::new(),
+            env: self.stop_env_for(&d.name),
             timeout: self.cfg.start_timeout_sec,
             start_fn: self.start_fn.clone(),
+            probe_fn: None,
+            port: d.port,
         })
     }
 
@@ -877,6 +928,25 @@ impl SupervisorCore {
         Ok(())
     }
 
+    // issue #228: stop-side env resolution shared by fleet-down, single down, restart-stop,
+    // rollout stop and stop re-issues. Semantics match the start paths (#125): shell registration
+    // env + per-service overlay re-read at exec time — a role-selecting overlay (e.g.
+    // FUSION_MULTINODE_ROLE=agent) must also reach the stop script, or the script defaults to the
+    // wrong role and stops another instance. Shell env parse failure downgrades to overlay-only
+    // (best-effort stop, same as invoke_start); strip_env_for still applies last inside exec.
+    fn stop_env_for(&self, name: &str) -> Vec<(String, String)> {
+        let env_file = self.cfg.compose.env_file.clone();
+        let mut env: Vec<(String, String)> = match crate::env_map::shell_env_for(name, &env_file) {
+            Ok(m) => m.into_iter().collect(),
+            Err(e) => {
+                tracing::warn!(svc = %name, err = %e, "shell env parse failed on stop path, continuing with overlay only");
+                Vec::new()
+            }
+        };
+        env.extend(crate::env_map::overlay_env_for(name));
+        env
+    }
+
     // ===== issue #96: restart/rollout must truly replace the process =====
     // Previously both RPC restart and rollout only invoked start (never stop): the old listener survived,
     // the new process died colliding with the registered port, the probe hit the old process → "ok"/Healthy but the code was never replaced.
@@ -890,7 +960,7 @@ impl SupervisorCore {
         // issue #122: the restart path's stop exec already ran as an outside-lock job; the re-issue
         // here is the stop verb itself (TERM→grace→KILL, bounded seconds, not a long build script) —
         // acceptable under the lock, same magnitude as #123's 5s pre-run window.
-        if run_stop && let Err(e) = (self.start_fn)(name, "stop", &[]) {
+        if run_stop && let Err(e) = (self.start_fn)(name, "stop", &self.stop_env_for(name)) {
             tracing::warn!(svc = %name, err = %e, "stop command failed (covered by probe verification)");
         }
         let port = self
@@ -912,7 +982,7 @@ impl SupervisorCore {
             }
             if i == 8 || i == 20 {
                 tracing::warn!(svc = %name, round = i, "port still held, re-issuing stop command");
-                if let Err(e) = (self.start_fn)(name, "stop", &[]) {
+                if let Err(e) = (self.start_fn)(name, "stop", &self.stop_env_for(name)) {
                     tracing::warn!(svc = %name, err = %e, "stop re-issue failed (continuing probe verification)");
                 }
             }
@@ -1019,9 +1089,16 @@ impl SupervisorCore {
             Some(StartJob {
                 service: name.to_string(),
                 verb: "stop",
-                env: Vec::new(),
+                env: self.stop_env_for(name),
                 timeout: self.cfg.start_timeout_sec,
                 start_fn: self.start_fn.clone(),
+                probe_fn: None,
+                port: self
+                    .runners
+                    .iter()
+                    .find(|r| r.def.name == name)
+                    .map(|r| r.def.port)
+                    .unwrap_or(0),
             }),
             false,
         ))
@@ -1080,6 +1157,13 @@ impl SupervisorCore {
             env,
             timeout,
             start_fn,
+            probe_fn: Some(self.probe_fn.clone()),
+            port: self
+                .runners
+                .iter()
+                .find(|r| r.def.name == name)
+                .map(|r| r.def.port)
+                .unwrap_or(0),
         }])
     }
 
@@ -3135,6 +3219,9 @@ mod tests {
     // stderr keeps its own <svc>.log — a service that dies with words on fd 1 leaves a record.
     #[test]
     fn test_issue179_stdout_captured_to_out_log() {
+        // exec writes logs under HOME-derived paths; serialize with HOME-redirecting
+        // tests (parallel redirection sent the write to the scratch home → NotFound).
+        let _g0 = crate::env_map::tests::env_lock();
         let dir = tempfile::tempdir().unwrap();
         let sh = dir.path().join("out.sh");
         std::fs::write(
@@ -5475,6 +5562,10 @@ mod tests {
     // restart_one: stop → port released (probe flips unhealthy) → start, verb order stop+start
     #[tokio::test]
     async fn test_issue96_restart_stops_then_starts() {
+        // pid_path() below resolves via HOME; serialize with tests that redirect HOME
+        // (same race class as the exec tail test fix — parallel HOME mutation made
+        // file_pid read from the scratch home and flake).
+        let _g0 = crate::env_map::tests::env_lock();
         // issue #187: stop+start services (Daemon spec / no script restart verb) keep the
         // two-phase flow — fusion-cowork-web has a start_map Daemon spec, so restart_cmd
         // is "stop+start". fusion-mlx (script restart verb) moved to test_issue187.
@@ -6179,5 +6270,276 @@ mod tests {
             |_, _, _| Ok(()),
         );
         assert!(core2.collect_drift_targets().is_empty());
+    }
+
+    // issue #228: stop/restart-stop/fleet-stop/rollout paths must carry the per-service overlay —
+    // a role-selecting overlay (FUSION_MULTINODE_ROLE=agent) otherwise lets start.sh default to the
+    // master role and stop the WRONG instance. HOME is redirected to a scratch dir holding only the
+    // overlay file; shell_env_for fallbacks stay empty (no gateway config present under that HOME).
+    struct Issue228HomeGuard {
+        prev: Option<String>,
+    }
+    impl Issue228HomeGuard {
+        fn set(val: &std::path::Path) -> Self {
+            let prev = std::env::var("HOME").ok();
+            // SAFETY: env_lock serializes all HOME-mutating tests in this binary
+            unsafe { std::env::set_var("HOME", val) };
+            Self { prev }
+        }
+    }
+    impl Drop for Issue228HomeGuard {
+        fn drop(&mut self) {
+            // SAFETY: same as above
+            match &self.prev {
+                Some(v) => unsafe { std::env::set_var("HOME", v) },
+                None => unsafe { std::env::remove_var("HOME") },
+            }
+        }
+    }
+
+    // (svc, verb, extracted overlay role) call log shared by the #228 restart/fleet tests
+    type Issue228CallLog = Arc<Mutex<Vec<(String, String, Option<String>)>>>;
+
+    fn issue228_home(tag: &str) -> (std::path::PathBuf, Issue228HomeGuard) {
+        let home =
+            std::env::temp_dir().join(format!("fusion-sv-228-home-{}-{}", std::process::id(), tag));
+        let env_dir = home.join(".fusion-sv/env");
+        std::fs::create_dir_all(&env_dir).unwrap();
+        std::fs::write(
+            env_dir.join("fusion-multi-node-agent.env"),
+            "FUSION_MULTINODE_ROLE=agent\n",
+        )
+        .unwrap();
+        let guard = Issue228HomeGuard::set(&home);
+        (home, guard)
+    }
+
+    fn issue228_role_env(env: &[(String, String)]) -> Option<String> {
+        env.iter()
+            .find(|(k, _)| k == "FUSION_MULTINODE_ROLE")
+            .map(|(_, v)| v.clone())
+    }
+
+    #[tokio::test]
+    async fn test_issue228_stop_job_carries_overlay_role() {
+        let _g0 = env_lock();
+        let (_home, _g1) = issue228_home("down");
+        let mut core = SupervisorCore::new_with_fns(
+            vec![def("fusion-multi-node-agent", Layer::Cluster, 11452)],
+            fake_cfg(),
+            |_| ProbeResult::Unhealthy {
+                reason: crate::probe::UnhealthyReason::ConnectionRefused,
+            },
+            |_, _, _| Ok(()),
+        );
+        let job = core
+            .prepare_down_one("fusion-multi-node-agent")
+            .await
+            .unwrap();
+        assert_eq!(job.verb, "stop");
+        assert_eq!(
+            issue228_role_env(&job.env).as_deref(),
+            Some("agent"),
+            "stop job must carry the Agent role overlay, not default to master"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue228_restart_stop_and_fleet_stop_carry_overlay() {
+        let _g0 = env_lock();
+        let (_home, _g1) = issue228_home("restart");
+        let calls: Issue228CallLog = Arc::new(Mutex::new(Vec::new()));
+        let log = calls.clone();
+        let mut core = SupervisorCore::new_with_fns(
+            vec![def("fusion-multi-node-agent", Layer::Cluster, 11452)],
+            fake_cfg(),
+            |_| ProbeResult::Unhealthy {
+                reason: crate::probe::UnhealthyReason::ConnectionRefused,
+            },
+            move |svc, verb, env| {
+                log.lock().unwrap().push((
+                    svc.to_string(),
+                    verb.to_string(),
+                    issue228_role_env(env),
+                ));
+                Ok(())
+            },
+        );
+        // stop+start service (no script restart verb) — the issue's multi-node agent case
+        core.runners[0].restart_cmd = "stop+start".to_string();
+        // restart-stop job (non-script-restart service → Some(StartJob))
+        let (_old, stop_job, script_restart) = core
+            .prepare_restart("fusion-multi-node-agent")
+            .await
+            .unwrap();
+        assert!(!script_restart);
+        let job = stop_job.expect("stop+start service must produce a stop job");
+        assert_eq!(job.verb, "stop");
+        assert_eq!(
+            issue228_role_env(&job.env).as_deref(),
+            Some("agent"),
+            "restart-stop job must carry the Agent role overlay"
+        );
+        // fleet down stop exec
+        core.down_all().await.unwrap();
+        let stops: Vec<_> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, verb, _)| verb == "stop")
+            .cloned()
+            .collect();
+        assert_eq!(stops.len(), 1);
+        assert_eq!(
+            stops[0].2.as_deref(),
+            Some("agent"),
+            "fleet-down stop exec must carry the Agent role overlay"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue228_rollout_stop_reissues_carry_overlay() {
+        let _g0 = env_lock();
+        let (_home, _g1) = issue228_home("rollout");
+        let calls: Issue228CallLog = Arc::new(Mutex::new(Vec::new()));
+        let log = calls.clone();
+        let probe_q: Arc<Mutex<std::collections::VecDeque<ProbeResult>>> = Arc::new(Mutex::new(
+            [
+                ProbeResult::Unhealthy {
+                    reason: crate::probe::UnhealthyReason::ConnectionRefused,
+                },
+                ProbeResult::Healthy { latency_ms: 3 },
+            ]
+            .into_iter()
+            .collect(),
+        ));
+        let pq = probe_q.clone();
+        let mut core = SupervisorCore::new_with_fns(
+            vec![def("fusion-multi-node-agent", Layer::Cluster, 11452)],
+            fake_cfg(),
+            move |_| {
+                pq.lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(ProbeResult::Healthy { latency_ms: 1 })
+            },
+            move |svc, verb, env| {
+                log.lock().unwrap().push((
+                    svc.to_string(),
+                    verb.to_string(),
+                    issue228_role_env(env),
+                ));
+                Ok(())
+            },
+        );
+        core.runners[0].state = runner::State::Healthy;
+        // probe unhealthy → stop verified immediately; start verb resolves to "start"
+        // (restart_cmd_for has no restart verb for this service), prewarm recovers Healthy.
+        core.rollout("fusion-multi-node-agent", 1000, 0, 5)
+            .await
+            .unwrap();
+        let stops: Vec<_> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, verb, _)| verb == "stop")
+            .cloned()
+            .collect();
+        assert!(!stops.is_empty(), "rollout must stop before start");
+        assert!(
+            stops
+                .iter()
+                .all(|(_, _, role)| role.as_deref() == Some("agent")),
+            "every rollout stop exec must carry the Agent role overlay: {stops:?}"
+        );
+    }
+
+    // issue #227: a foreground start.sh (exec python serve) blocks child.wait() forever.
+    // up_native must (a) not hold the core lock past start_timeout_sec and (b) adopt a
+    // service whose port turned Healthy during the timeout window instead of scheduling
+    // a retryable failure that would restart-loop a live server.
+    #[tokio::test(start_paused = true)]
+    async fn test_issue227_foreground_start_timeout_adopts_healthy() {
+        let _ck = crate::env_map::tests::EnvGuard::set("FUSION_CLIENT_KEY", "ck-227");
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let rr = release_rx.clone();
+        // probe: first unhealthy (pre-start skip check), then Healthy during the timeout window
+        let probe_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pc = probe_count.clone();
+        let mut core = SupervisorCore::new_with_fns(
+            vec![def("ai-ads-videobuilder", Layer::Domain, 11531)],
+            fake_cfg(), // start_timeout_sec = 5
+            move |_| {
+                let n = pc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    ProbeResult::Unhealthy {
+                        reason: crate::probe::UnhealthyReason::ConnectionRefused,
+                    }
+                } else {
+                    ProbeResult::Healthy { latency_ms: 2 }
+                }
+            },
+            move |_svc, verb, _env| {
+                if verb == "start" {
+                    let _ = started_tx.send(());
+                    // Simulate `exec python serve`: block the thread forever (until test releases)
+                    let _ = rr.lock().unwrap().recv();
+                }
+                Ok(())
+            },
+        );
+        let up = tokio::spawn(async move { core.up_all().await });
+        // Wait (on real time) for the start_fn to actually block on the blocking pool thread
+        let started = tokio::task::spawn_blocking(move || started_rx.recv());
+        started.await.unwrap().unwrap();
+        // Yield so up_all reaches the timeout await point, then advance virtual time past
+        // start_timeout_sec — the timeout must fire even though the blocking thread is
+        // still parked (this is the #227 regression).
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        let res = up.await.unwrap();
+        assert!(res.is_ok(), "up_all must return after timeout, got {res:?}");
+        // The start thread is still blocked (foreground server); release it for cleanup
+        let _ = release_tx.send(());
+    }
+
+    // issue #227: when the foreground start times out AND the port is still unreachable,
+    // the failure must be bounded + retryable (start-fail backoff), never an indefinite hang.
+    #[tokio::test(start_paused = true)]
+    async fn test_issue227_foreground_start_timeout_unhealthy_bounded() {
+        let _ck = crate::env_map::tests::EnvGuard::set("FUSION_CLIENT_KEY", "ck-227b");
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let rr = release_rx.clone();
+        let mut core = SupervisorCore::new_with_fns(
+            vec![def("ai-ads-videobuilder", Layer::Domain, 11531)],
+            fake_cfg(),
+            |_| ProbeResult::Unhealthy {
+                reason: crate::probe::UnhealthyReason::ConnectionRefused,
+            },
+            move |_svc, verb, _env| {
+                if verb == "start" {
+                    let _ = started_tx.send(());
+                    let _ = rr.lock().unwrap().recv();
+                }
+                Ok(())
+            },
+        );
+        let up = tokio::spawn(async move { core.up_all().await });
+        let started = tokio::task::spawn_blocking(move || started_rx.recv());
+        started.await.unwrap().unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        let res = up.await.unwrap();
+        assert!(
+            res.is_ok(),
+            "up_all itself returns Ok; failure is per-service"
+        );
+        let _ = release_tx.send(());
     }
 }

@@ -541,7 +541,9 @@ fn pg_db_for(svc: &str, env_file: &std::path::Path, compose_on: bool) -> String 
 // issue #125: per-service env overlay (`~/.fusion-sv/env/<svc>.env`).
 // Operators no longer need to detour through manual start.sh to change env
 // vars (the daemon env snapshot is fixed and existing injections only cover
-// known names). Every exec path (up / restart / rollout / crash auto-recovery)
+// known names). Every exec path (up / down / restart / rollout / crash
+// auto-recovery — stop paths included since #228, so a role-selecting overlay
+// also reaches the stop script)
 // re-reads the file on the spot, layered after shell/sidecar injections (same
 // key overrides the old value), so auto-recovery automatically carries the
 // operator's variables too. Priority: process env -> per-service file ->
@@ -643,7 +645,13 @@ pub(crate) mod tests {
             v == 0
         });
         EnvLockGuard {
-            _inner: outermost.then(|| M.get_or_init(|| Mutex::new(())).lock().unwrap()),
+            // Poison recovery: one test's assertion panic must not cascade every other
+            // env-mutating test in the same process into PoisonError noise.
+            _inner: outermost.then(|| {
+                M.get_or_init(|| Mutex::new(()))
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+            }),
         }
     }
 
