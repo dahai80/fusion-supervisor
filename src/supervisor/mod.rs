@@ -5864,15 +5864,25 @@ mod tests {
             .unwrap();
         core.up_boot_set().await.unwrap();
         let got: Vec<String> = calls.lock().unwrap().clone();
-        // Order: layer order (fixed/layer) — mlx, gateway (Core), rag (Platform)
+        let rag_index = got
+            .iter()
+            .position(|s| s == "fusion-rag/start")
+            .expect("fusion-rag starts exactly once");
         assert_eq!(
-            got,
-            vec![
-                "fusion-mlx/start",
-                "fusion-gateway/start",
-                "fusion-rag/start"
-            ]
+            got.iter()
+                .filter(|s| *s == "fusion-rag/start")
+                .count(),
+            1
         );
+        for core_service in ["fusion-mlx/start", "fusion-gateway/start"] {
+            assert_eq!(got.iter().filter(|s| *s == core_service).count(), 1);
+            let index = got
+                .iter()
+                .position(|s| s == core_service)
+                .expect("Core service started");
+            assert!(index < rag_index, "Core must finish before Platform");
+        }
+        // Same-layer starts are concurrent; only the layer boundary is deterministic.
         // health (T2, no pin) does not participate
         assert!(!got.iter().any(|s| s.starts_with("fusion-health")));
     }
