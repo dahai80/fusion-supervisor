@@ -24,6 +24,9 @@ pub struct ProbeSpec {
     // a 2s timeout misjudges a healthy-but-busy service as down and triggers a restart
     // (killing in-flight traffic).
     pub timeout: Option<Duration>,
+    // issue #230: UDS JSON-RPC method override. None = legacy "ping" envelope;
+    // fusion-harness's health contract is `hello` (capabilities + protocol version).
+    pub method: Option<String>,
 }
 
 impl ProbeSpec {
@@ -35,6 +38,7 @@ impl ProbeSpec {
             socket: None,
             pidfile: None,
             timeout: None,
+            method: None,
         }
     }
     // issue #79: HTTP probe spec with a timeout override
@@ -52,6 +56,14 @@ impl ProbeSpec {
             socket: Some(socket.to_string()),
             pidfile: None,
             timeout: None,
+            method: None,
+        }
+    }
+    // issue #230: UDS probe with a custom JSON-RPC method (e.g. harness `hello`).
+    pub fn uds_method(socket: &str, method: &str) -> Self {
+        Self {
+            method: Some(method.to_string()),
+            ..Self::uds(socket)
         }
     }
     pub fn tcp(port: u16) -> Self {
@@ -62,6 +74,7 @@ impl ProbeSpec {
             socket: None,
             pidfile: None,
             timeout: None,
+            method: None,
         }
     }
 
@@ -75,6 +88,7 @@ impl ProbeSpec {
             socket: None,
             pidfile: Some(path.to_string()),
             timeout: None,
+            method: None,
         }
     }
 
@@ -260,12 +274,26 @@ async fn probe_uds(spec: &ProbeSpec) -> ProbeResult {
     }
 }
 
+// issue #230: expand a leading `~/` against HOME so a UDS socket path can be declared
+// with the same convention as the #160 pidfile probe. Absolute paths pass through.
+fn expand_uds_socket(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return format!("{home}/{rest}");
+    }
+    raw.to_string()
+}
+
 #[cfg(unix)]
 async fn probe_uds_unix(spec: &ProbeSpec) -> ProbeResult {
-    let sock = spec.socket.as_deref().unwrap_or("/tmp/fusion-sv.sock");
+    let raw = spec.socket.as_deref().unwrap_or("/tmp/fusion-sv.sock");
+    // issue #230: harness socket is declared with a `~` prefix — expand against HOME
+    // (same convention as the #160 pidfile probe) so the path resolves at probe time.
+    let sock = expand_uds_socket(raw);
     let conn = tokio::time::timeout(
         spec.effective_timeout(),
-        tokio::net::UnixStream::connect(sock),
+        tokio::net::UnixStream::connect(&sock),
     )
     .await;
     let mut stream = match conn {
@@ -283,10 +311,13 @@ async fn probe_uds_unix(spec: &ProbeSpec) -> ProbeResult {
             };
         }
     };
-    // Send the repo's existing envelope ping. The protocol is newline-delimited (the server reads
-    // via lines()/readline()); without \n the peer cannot parse. And a reply must be read to count
-    // as alive — write-only would let a dispatch-stuck daemon pass (fake Healthy).
-    let req = "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}\n";
+    // Send the JSON-RPC envelope. The protocol is newline-delimited (the server reads
+    // via lines()/readline()); without \n the peer cannot parse. And a reply must be read
+    // to count as alive — write-only would let a dispatch-stuck daemon pass (fake Healthy).
+    // Method defaults to the legacy `ping`; issue #230 lets services declare a real health
+    // method (harness `hello` returns capabilities + protocol version).
+    let method = spec.method.as_deref().unwrap_or("ping");
+    let req = format!("{{\"jsonrpc\":\"2.0\",\"method\":\"{method}\",\"id\":1}}\n");
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     if stream.write_all(req.as_bytes()).await.is_err() {
         return ProbeResult::Unhealthy {
@@ -338,6 +369,62 @@ mod tests {
         let s = ProbeSpec::uds("/tmp/fusion-sv.sock");
         assert!(matches!(s.kind, ProbeKind::Uds));
         assert_eq!(s.socket.as_deref(), Some("/tmp/fusion-sv.sock"));
+    }
+
+    // issue #230: UDS probe with a non-default JSON-RPC method — harness's health
+    // contract is `hello` (capabilities + protocol version), not the legacy `ping`.
+    #[test]
+    fn test_probe_spec_uds_method_override() {
+        let s = ProbeSpec::uds_method("/tmp/fusion-harness.sock", "hello");
+        assert!(matches!(s.kind, ProbeKind::Uds));
+        assert_eq!(s.socket.as_deref(), Some("/tmp/fusion-harness.sock"));
+        assert_eq!(s.method.as_deref(), Some("hello"));
+        // default ctor keeps the legacy ping fallback (method None → probe sends "ping")
+        assert_eq!(ProbeSpec::uds("/tmp/fusion-event.sock").method, None);
+    }
+
+    #[tokio::test]
+    async fn test_probe_uds_sends_configured_method() {
+        use std::os::unix::net::UnixListener as StdUnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("hello.sock");
+        let listener = StdUnixListener::bind(&sock).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            let (stream, _) = listener.accept().unwrap();
+            let mut rdr = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            rdr.read_line(&mut line).unwrap();
+            tx.send(line.clone()).unwrap();
+            let mut w = stream;
+            let reply = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true,\"protocol\":\"fusion-harness\"}}\n";
+            let _ = w.write_all(reply.as_bytes());
+        });
+        let spec = ProbeSpec::uds_method(sock.to_str().unwrap(), "hello");
+        let r = probe_uds_unix(&spec).await;
+        assert!(matches!(r, ProbeResult::Healthy { .. }));
+        let sent = rx.recv().unwrap();
+        assert!(
+            sent.contains("\"method\":\"hello\""),
+            "probe must send the configured method, got: {sent}"
+        );
+    }
+
+    // issue #230: harness socket is declared with a `~` prefix ($HOME/.fusion/run/...) —
+    // the UDS probe must expand it the same way the #160 pidfile probe does, otherwise
+    // the socket never resolves and the service pins permanently Unhealthy.
+    #[test]
+    fn test_uds_socket_tilde_expansion() {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        let expanded = expand_uds_socket("~/.fusion/run/harness.sock");
+        assert_eq!(
+            expanded,
+            format!("{home}/.fusion/run/harness.sock"),
+            "~ prefix must expand against HOME"
+        );
+        // absolute paths pass through untouched
+        assert_eq!(expand_uds_socket("/tmp/x.sock"), "/tmp/x.sock");
     }
 
     // issue #79: timeout override constructor + default None (global 2s)
