@@ -193,7 +193,9 @@ pub fn name_to_dir(name: &str) -> &str {
 }
 
 pub fn layer_of(name: &str) -> Layer {
-    let core = ["fusion-mlx", "fusion-gateway"];
+    // issue #230: fusion-harness is a UDS daemon the gateway's pre_llm/post_llm spool
+    // and Console usage view dial at runtime — it must start before fusion-gateway.
+    let core = ["fusion-mlx", "fusion-harness", "fusion-gateway"];
     let platform = [
         "fusion-rag",
         "fusion-model-hub",
@@ -563,6 +565,8 @@ external_tools: []
     fn test_layer_of() {
         assert!(matches!(layer_of("fusion-mlx"), Layer::Core));
         assert!(matches!(layer_of("fusion-gateway"), Layer::Core));
+        // issue #230: harness UDS daemon must start before gateway (Core layer)
+        assert!(matches!(layer_of("fusion-harness"), Layer::Core));
         assert!(matches!(layer_of("fusion-rag"), Layer::Platform));
         assert!(matches!(layer_of("fusion-code-modelization"), Layer::App));
         assert!(matches!(layer_of("fusion-multi-node"), Layer::Cluster));

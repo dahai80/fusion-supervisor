@@ -45,6 +45,14 @@ fn build_table() -> HashMap<&'static str, ProbeSpec> {
     // issue #216: fusion-event UDS daemon — no TCP port, JSON-RPC ping over
     // /tmp/fusion-event.sock (FUSION_EVENT_SOCK env override on the event side)
     m.insert("fusion-event", ProbeSpec::uds("/tmp/fusion-event.sock"));
+    // issue #230: fusion-harness UDS daemon (gateway pre_llm/post_llm + Console usage
+    // depend on it) — health = JSON-RPC `hello` returning capabilities + protocol
+    // version, not a bare connect. Socket lives under $HOME/.fusion/run (FUSION_HOME
+    // override on the daemon side); `~` expanded by the probe (#160 convention).
+    m.insert(
+        "fusion-harness",
+        ProbeSpec::uds_method("~/.fusion/run/harness.sock", "hello"),
+    );
     // domain
     // issue #34: routes are mounted under the /api/v1 prefix (api/app.py include_router), root /health 404
     m.insert("fusion-health", ProbeSpec::http(11469, "/api/v1/health"));
@@ -202,6 +210,22 @@ mod tests {
         // issue #34: after memory switched to HTTP, fusion-projects is the representative UDS probe
         let s = probe_spec_for("fusion-projects", 11440);
         assert!(matches!(s.kind, ProbeKind::Uds));
+    }
+
+    #[test]
+    fn test_issue230_fusion_harness_probe_hello() {
+        // harness socket lives under $FUSION_HOME/run (default $HOME/.fusion/run);
+        // the `~` prefix is expanded by the probe (issue #160 precedent).
+        let s = probe_spec_for("fusion-harness", 0);
+        assert!(matches!(s.kind, ProbeKind::Uds));
+        assert_eq!(s.socket.as_deref(), Some("~/.fusion/run/harness.sock"));
+        assert_eq!(
+            s.method.as_deref(),
+            Some("hello"),
+            "harness health contract is hello (capabilities + protocol), not ping"
+        );
+        // start.sh has a real restart verb (stop; start) — script-owned restart path
+        assert_eq!(restart_cmd_for("fusion-harness"), "restart");
     }
 
     #[test]
