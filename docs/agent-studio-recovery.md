@@ -34,11 +34,11 @@ The inspection sends only `daemon.active_sessions`. It accepts a result containi
 
 Other services keep their existing manual lifecycle behavior. Automatic tick recovery never queries active sessions; it follows readiness and bounded recovery only. Operator Stopped/drain intent remains sticky during in-flight recovery.
 
-## Current upstream limitation and operator response
+## Upstream contract and deployment requirement
 
-The agent-studio source inspected for issue #232 does not implement `daemon.active_sessions`. Consequently, deployed manual restart, drain, and rollout operations refuse because active-work inspection is unsupported. This is intentional fail-closed protection, not a claim that no sessions exist. Supervisor Core remains limited to daemon lifecycle and readiness; it does not dispatch agent sessions, start team leads, invoke members, or execute workflows.
+Agent-studio v0.19.27 (PR #958, issue #957) implements UDS-aware `start.sh start` and the non-secret `daemon.active_sessions` method. The count-only method is pre-auth allowlisted alongside `ping` on the peer-UID-verified UDS control plane. The deployed agent-studio version must support this method before zero-session manual operations can proceed; older versions and any unsupported or unavailable inspection still refuse fail-closed. Do not bypass the safety check with `daemon.status`, fabricated credentials, socket unlinking, or an unverified process restart.
 
-Upstream coordination is tracked at https://github.com/dahai80/fusion-agent-studio/issues/957, requesting UDS-aware start behavior and a non-secret count-only active-session method. Once that method is deployed, zero sessions permits the requested operation and a positive count still refuses it. Until then, use the agent-studio owning repository's documented operational procedure; do not bypass the safety check with `daemon.status`, fabricated credentials, socket unlinking, or an unverified process restart.
+Supervisor Core remains limited to daemon lifecycle and readiness; it does not dispatch agent sessions, start team leads, invoke members, or execute workflows. Upstream coordination: https://github.com/dahai80/fusion-agent-studio/issues/957.
 
 ## Verification
 
