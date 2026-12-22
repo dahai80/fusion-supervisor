@@ -195,7 +195,16 @@ pub fn name_to_dir(name: &str) -> &str {
 pub fn layer_of(name: &str) -> Layer {
     // issue #230: fusion-harness is a UDS daemon the gateway's pre_llm/post_llm spool
     // and Console usage view dial at runtime — it must start before fusion-gateway.
-    let core = ["fusion-mlx", "fusion-harness", "fusion-gateway"];
+    // issue #232: agent-studio/cowork are Core consumers of the gateway. Stable
+    // registry order keeps gateway ahead of them; they precede Platform/App work.
+    let core = [
+        "fusion-mlx",
+        "fusion-harness",
+        "fusion-gateway",
+        "fusion-agent-studio",
+        "fusion-cowork",
+        "fusion-cowork-web",
+    ];
     let platform = [
         "fusion-rag",
         "fusion-model-hub",
@@ -546,19 +555,61 @@ external_tools: []
         assert_eq!(name_to_dir("fusion-drama-backend"), "fusion-drama");
     }
 
-    // issue #29: the four shell module services should land in the App layer
-    // (gateway starts first in the Core layer, satisfying the "gateway before
-    // modules" registration order dependency)
     #[test]
-    fn test_shell_ecosystem_layer_app_after_core() {
-        assert!(matches!(layer_of("fusion-cowork-web"), Layer::App));
-        assert!(matches!(layer_of("fusion-trainer-bridge"), Layer::App));
-        assert!(matches!(
+    fn test_issue232_core_consumers_precede_platform_and_apps() {
+        for name in [
+            "fusion-agent-studio",
+            "fusion-cowork",
+            "fusion-cowork-web",
+        ] {
+            assert_eq!(layer_of(name), Layer::Core, "{name} must be Core");
+        }
+        assert_eq!(layer_of("fusion-trainer-bridge"), Layer::App);
+        assert_eq!(
             layer_of("fusion-plugins-ecosystem-console"),
             Layer::App
-        ));
-        assert!(matches!(layer_of("fusion-agent-studio"), Layer::App));
-        assert!(matches!(layer_of("fusion-gateway"), Layer::Core));
+        );
+        // Registry source order puts gateway ahead of its Core consumers.
+        let defs = [
+            "fusion-gateway",
+            "fusion-agent-studio",
+            "fusion-cowork-web",
+            "fusion-cowork",
+            "fusion-rag",
+            "fusion-web-shell",
+        ]
+        .into_iter()
+        .map(|name| ServiceDef {
+            name: name.into(),
+            port: 0,
+            repo_dir: name.into(),
+            purpose: String::new(),
+            fixed: false,
+            managed: true,
+            layer: layer_of(name),
+            boot_tier: BootTier::T0,
+        })
+        .collect();
+        let names: Vec<_> = ServiceManifest::sort_by_layer(defs)
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        let gateway = names.iter().position(|n| n == "fusion-gateway").unwrap();
+        let platform = names.iter().position(|n| n == "fusion-rag").unwrap();
+        let app = names
+            .iter()
+            .position(|n| n == "fusion-web-shell")
+            .unwrap();
+        for name in [
+            "fusion-agent-studio",
+            "fusion-cowork",
+            "fusion-cowork-web",
+        ] {
+            let index = names.iter().position(|n| n == name).unwrap();
+            assert!(gateway < index, "gateway must precede {name}");
+            assert!(index < platform, "{name} must precede Platform");
+            assert!(index < app, "{name} must precede App");
+        }
     }
 
     #[test]

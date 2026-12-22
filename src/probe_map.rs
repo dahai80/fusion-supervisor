@@ -174,6 +174,9 @@ pub fn restart_cmd_for(name: &str) -> &'static str {
     // issue #181: ai-family / ai-trysuite conditions removed with the de-managed
     // business/ ai-* fleet (no runner, restart never called for them)
     if name == "fusion-store"
+        // issue #232: agent-studio start can be a process-only no-op when UDS is
+        // absent. Recovery must replace the process through the bounded stop+start flow.
+        || name == "fusion-agent-studio"
         // issue #89: fusion-design start.sh only has start|stop|status|log, no restart
         || name == "fusion-design"
         // issue #216: fusion-event start.sh only has start|stop|status|log|doctor|install|uninstall, no restart
@@ -197,6 +200,17 @@ pub fn start_sh_path(repo_dir: &str) -> PathBuf {
 mod tests {
     use super::*;
     use crate::probe::ProbeKind;
+
+    #[test]
+    fn test_issue232_cowork_health_and_agent_studio_replacement() {
+        for (name, port) in [("fusion-cowork", 11438), ("fusion-cowork-web", 11461)] {
+            let spec = probe_spec_for(name, port);
+            assert!(matches!(spec.kind, ProbeKind::Http));
+            assert_eq!(spec.port, port);
+            assert_eq!(spec.path.as_deref(), Some("/health"));
+        }
+        assert_eq!(restart_cmd_for("fusion-agent-studio"), "stop+start");
+    }
 
     #[test]
     fn test_probe_spec_known_http() {
