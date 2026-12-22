@@ -1,3 +1,22 @@
+---
+doc_id: fusion-supervisor/agent-studio-recovery
+product: fusion-supervisor
+class: core
+entry: service
+doc_type: guide
+title: { zh: "Agent Studio 就绪与恢复", en: "Agent Studio Readiness and Recovery" }
+audience: engineer
+status: draft
+version: 0.1.107
+updated: 2026-12-22
+owner: "@dahai"
+source_of_truth:
+  - src/probe.rs
+  - src/active_work.rs
+  - src/supervisor/mod.rs
+  - src/rpc/server.rs
+---
+
 # Agent Studio Readiness and Recovery
 
 ## Consumer-facing readiness
