@@ -377,20 +377,42 @@ async fn probe_uds_unix(spec: &ProbeSpec) -> ProbeResult {
     let method = spec.method.as_deref().unwrap_or("ping");
     let req = format!("{{\"jsonrpc\":\"2.0\",\"method\":\"{method}\",\"id\":1}}\n");
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    if stream.write_all(req.as_bytes()).await.is_err() {
+    let strict_agent_studio = spec.service.as_deref() == Some("fusion-agent-studio");
+    if !matches!(
+        tokio::time::timeout(spec.effective_timeout(), stream.write_all(req.as_bytes())).await,
+        Ok(Ok(()))
+    ) {
         return ProbeResult::Unhealthy {
-            reason: UnhealthyReason::UdsBadReply,
+            reason: if strict_agent_studio {
+                UnhealthyReason::Timeout
+            } else {
+                UnhealthyReason::UdsBadReply
+            },
         };
     }
     let mut buf = [0u8; 512];
     match tokio::time::timeout(spec.effective_timeout(), stream.read(&mut buf)).await {
         Ok(Ok(n)) if n > 0 => {
-            if spec.service.as_deref() == Some("fusion-agent-studio") {
-                // issue #232: generic UDS probes accept any reply because some peers
-                // use service-specific health envelopes. Agent-studio is stricter:
-                // matching JSON-RPC id and result.pong=true are required. Never log
-                // response bytes; log only the category and non-secret socket path.
-                let ready = serde_json::from_slice::<serde_json::Value>(&buf[..n])
+            if strict_agent_studio {
+                let mut response = Vec::with_capacity(n);
+                response.extend_from_slice(&buf[..n]);
+                while !response.contains(&b'\n') && response.len() <= 4096 {
+                    match tokio::time::timeout(spec.effective_timeout(), stream.read(&mut buf))
+                        .await
+                    {
+                        Ok(Ok(n)) if n > 0 => {
+                            response.extend_from_slice(&buf[..n]);
+                        }
+                        Ok(Ok(_)) | Ok(Err(_)) | Err(_) => break,
+                    }
+                }
+                let Some(newline) = response.iter().position(|byte| *byte == b'\n') else {
+                    tracing::debug!(sock = %sock, "agent-studio UDS reply incomplete or oversized");
+                    return ProbeResult::Unhealthy {
+                        reason: UnhealthyReason::UdsBadReply,
+                    };
+                };
+                let ready = serde_json::from_slice::<serde_json::Value>(&response[..newline])
                     .ok()
                     .is_some_and(|reply| {
                         reply.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0")
@@ -419,7 +441,7 @@ async fn probe_uds_unix(spec: &ProbeSpec) -> ProbeResult {
         Err(_) => ProbeResult::Unhealthy {
             // issue #232: only agent-studio distinguishes a silent peer as Timeout;
             // generic UDS services retain the established UdsBadReply classification.
-            reason: if spec.service.as_deref() == Some("fusion-agent-studio") {
+            reason: if strict_agent_studio {
                 UnhealthyReason::Timeout
             } else {
                 UnhealthyReason::UdsBadReply
@@ -635,6 +657,62 @@ mod tests {
         };
         assert_eq!(reason, UnhealthyReason::UdsConnectFailed);
         assert!(reason.restart_eligible());
+    }
+
+    #[tokio::test]
+    async fn test_issue232_uds_fragmented_valid_pong_is_healthy() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("fragmented.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut request)
+                .unwrap();
+            stream.write_all(b"{\"jsonrpc\":\"2.0\",").unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+            stream.write_all(b"\"id\":1,").unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+            stream.write_all(b"\"result\":{\"pong\":true}}\n").unwrap();
+        });
+        let result = probe_uds_unix(&ProbeSpec::agent_studio_uds(sock.to_str().unwrap())).await;
+        server.join().unwrap();
+        assert!(
+            matches!(result, ProbeResult::Healthy { .. }),
+            "fragmented valid pong must be healthy, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue232_uds_oversized_unterminated_reply_is_rejected() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("oversized.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut request)
+                .unwrap();
+            let chunk = vec![b' '; 4096];
+            for _ in 0..16 {
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let result = probe_uds_unix(&ProbeSpec::agent_studio_uds(sock.to_str().unwrap())).await;
+        server.join().unwrap();
+        let ProbeResult::Unhealthy { reason } = result else {
+            panic!("oversized reply must be unhealthy")
+        };
+        assert_eq!(reason, UnhealthyReason::UdsBadReply);
     }
 
     #[tokio::test]
