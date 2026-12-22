@@ -22,6 +22,8 @@ for the current version.
 
 ## Unreleased
 
+## v0.1.107
+
 ### Added
 - #232: promote agent-studio/cowork/cowork-web to fixed Core/T0, require
   consumer-facing strict agent-studio UDS `ping` readiness after process start,
