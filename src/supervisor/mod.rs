@@ -4138,17 +4138,26 @@ mod tests {
                 while std::time::Instant::now() < deadline {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            stream
+                                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                                .unwrap();
                             let mut request = [0u8; 256];
-                            let n = std::io::Read::read(&mut stream, &mut request).unwrap();
-                            assert!(n > 0, "strict ping request must arrive");
-                            let reply: &[u8] = if server_replaced.load(std::sync::atomic::Ordering::SeqCst) {
-                                br#"{"jsonrpc":"2.0","id":1,"result":{"pong":true}}
+                            match std::io::Read::read(&mut stream, &mut request) {
+                                Ok(n) if n > 0 => {}
+                                Ok(_) | Err(_) => continue,
+                            }
+                            let reply: &[u8] =
+                                if server_replaced.load(std::sync::atomic::Ordering::SeqCst) {
+                                    br#"{"jsonrpc":"2.0","id":1,"result":{"pong":true}}
 "#
-                            } else {
-                                br#"{"jsonrpc":"2.0","id":1,"result":{}}
+                                } else {
+                                    br#"{"jsonrpc":"2.0","id":1,"result":{}}
 "#
-                            };
-                            std::io::Write::write_all(&mut stream, reply).unwrap();
+                                };
+                            if std::io::Write::write_all(&mut stream, reply).is_err() {
+                                continue;
+                            }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(std::time::Duration::from_millis(10));

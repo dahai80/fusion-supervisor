@@ -1,3 +1,4 @@
+pub mod active_work;
 pub mod alert;
 pub mod backup;
 pub mod cli;

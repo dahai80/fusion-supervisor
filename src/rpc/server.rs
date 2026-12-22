@@ -96,6 +96,40 @@ async fn dispatch(
     token: &Option<String>,
     shutdown_tx: &std::sync::Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
 ) -> RpcResponse {
+    let checker = crate::active_work::production_checker();
+    dispatch_with_checker(req, core, token, shutdown_tx, checker).await
+}
+
+pub async fn dispatch_http_with_checker(
+    method: &str,
+    params: serde_json::Value,
+    core: &std::sync::Arc<tokio::sync::Mutex<SupervisorCore>>,
+    token: &Option<String>,
+    shutdown_tx: &std::sync::Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    checker: crate::active_work::ActiveWorkChecker,
+) -> RpcResponse {
+    dispatch_with_checker(
+        RpcRequest {
+            jsonrpc: "2.0".into(),
+            method: method.into(),
+            params,
+            id: 1,
+        },
+        core,
+        token,
+        shutdown_tx,
+        checker,
+    )
+    .await
+}
+
+async fn dispatch_with_checker(
+    req: RpcRequest,
+    core: &std::sync::Arc<tokio::sync::Mutex<SupervisorCore>>,
+    token: &Option<String>,
+    shutdown_tx: &std::sync::Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    checker: crate::active_work::ActiveWorkChecker,
+) -> RpcResponse {
     if let Some(expected) = token {
         let got = req
             .params
@@ -295,6 +329,22 @@ async fn dispatch(
             // issue #122: stop/start exec all outside the lock; only verify (bounded probing) holds it.
             // issue #187: restart-capable scripts (restart_cmd == "restart") skip the supervisor stop —
             // one "restart" verb exec (gateway #776 blue-green lives inside the script).
+            if svc == "fusion-agent-studio"
+                && let Some(message) = crate::active_work::refusal_message(
+                    "restart",
+                    &svc,
+                    tokio::task::spawn_blocking({
+                        let checker = checker.clone();
+                        let svc = svc.clone();
+                        move || checker(&svc)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("active-work checker failed: {e}"))),
+                )
+            {
+                tracing::warn!(svc = %svc, error = %message, "manual restart safety refusal");
+                return make_error(-32000, &message, req.id);
+            }
             let (old_pid, stop_job, script_restart) = {
                 let mut c = core.lock().await;
                 match c.prepare_restart(&svc).await {
@@ -415,6 +465,25 @@ async fn dispatch(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
+            let target = req
+                .params
+                .get("service")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if target.is_empty() || target == "fusion-agent-studio" {
+                let outcome = tokio::task::spawn_blocking({
+                    let checker = checker.clone();
+                    move || checker("fusion-agent-studio")
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("active-work checker failed: {e}")));
+                if let Some(message) =
+                    crate::active_work::refusal_message("drain", "fusion-agent-studio", outcome)
+                {
+                    tracing::warn!(error = %message, "manual drain safety refusal");
+                    return make_error(-32000, &message, req.id);
+                }
+            }
             let mut c = core.lock().await;
             match req.params.get("service").and_then(|v| v.as_str()) {
                 Some(s) if !s.is_empty() => match c.drain(s, now_ts) {
@@ -437,6 +506,22 @@ async fn dispatch(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
+            if svc == "fusion-agent-studio"
+                && let Some(message) = crate::active_work::refusal_message(
+                    "rollout",
+                    &svc,
+                    tokio::task::spawn_blocking({
+                        let checker = checker.clone();
+                        let svc = svc.clone();
+                        move || checker(&svc)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("active-work checker failed: {e}"))),
+                )
+            {
+                tracing::warn!(svc = %svc, error = %message, "manual rollout safety refusal");
+                return make_error(-32000, &message, req.id);
+            }
             let mut c = core.lock().await;
             let grace = c.cfg.drain_grace_sec;
             let prewarm_timeout = c.cfg.rollout_prewarm_timeout_sec;
