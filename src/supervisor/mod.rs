@@ -5868,12 +5868,7 @@ mod tests {
             .iter()
             .position(|s| s == "fusion-rag/start")
             .expect("fusion-rag starts exactly once");
-        assert_eq!(
-            got.iter()
-                .filter(|s| *s == "fusion-rag/start")
-                .count(),
-            1
-        );
+        assert_eq!(got.iter().filter(|s| *s == "fusion-rag/start").count(), 1);
         for core_service in ["fusion-mlx/start", "fusion-gateway/start"] {
             assert_eq!(got.iter().filter(|s| *s == core_service).count(), 1);
             let index = got

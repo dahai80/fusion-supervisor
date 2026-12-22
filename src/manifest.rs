@@ -557,18 +557,11 @@ external_tools: []
 
     #[test]
     fn test_issue232_core_consumers_precede_platform_and_apps() {
-        for name in [
-            "fusion-agent-studio",
-            "fusion-cowork",
-            "fusion-cowork-web",
-        ] {
+        for name in ["fusion-agent-studio", "fusion-cowork", "fusion-cowork-web"] {
             assert_eq!(layer_of(name), Layer::Core, "{name} must be Core");
         }
         assert_eq!(layer_of("fusion-trainer-bridge"), Layer::App);
-        assert_eq!(
-            layer_of("fusion-plugins-ecosystem-console"),
-            Layer::App
-        );
+        assert_eq!(layer_of("fusion-plugins-ecosystem-console"), Layer::App);
         // Registry source order puts gateway ahead of its Core consumers.
         let defs = [
             "fusion-gateway",
@@ -596,15 +589,8 @@ external_tools: []
             .collect();
         let gateway = names.iter().position(|n| n == "fusion-gateway").unwrap();
         let platform = names.iter().position(|n| n == "fusion-rag").unwrap();
-        let app = names
-            .iter()
-            .position(|n| n == "fusion-web-shell")
-            .unwrap();
-        for name in [
-            "fusion-agent-studio",
-            "fusion-cowork",
-            "fusion-cowork-web",
-        ] {
+        let app = names.iter().position(|n| n == "fusion-web-shell").unwrap();
+        for name in ["fusion-agent-studio", "fusion-cowork", "fusion-cowork-web"] {
             let index = names.iter().position(|n| n == name).unwrap();
             assert!(gateway < index, "gateway must precede {name}");
             assert!(index < platform, "{name} must precede Platform");
