@@ -70,14 +70,13 @@ impl StartJob {
                 // instead of erroring into a restart loop that would kill the healthy server.
                 if verb == "start"
                     && let (Some(probe), Some(spec)) = (&self.probe_fn, &self.probe_spec)
+                    && matches!(probe(spec), ProbeResult::Healthy { .. })
                 {
-                    if matches!(probe(spec), ProbeResult::Healthy { .. }) {
-                        tracing::info!(
-                            svc = %self.service,
-                            "start script still foreground at timeout but service is healthy — adopting (issue #227)"
-                        );
-                        return Ok(());
-                    }
+                    tracing::info!(
+                        svc = %self.service,
+                        "start script still foreground at timeout but service is healthy — adopting (issue #227)"
+                    );
+                    return Ok(());
                 }
                 tracing::warn!(svc = %self.service, verb, "exec timeout {timeout}s");
                 anyhow::bail!("{verb} timeout {timeout}s")

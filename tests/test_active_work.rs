@@ -254,8 +254,7 @@ fn test_issue232_active_work_peer_uid_must_match_current_user() {
 #[cfg(unix)]
 #[test]
 fn test_issue232_active_work_peer_uid_failure_refuses() {
-    let error = fusion_supervisor::active_work::validate_peer_uid(Err(std::io::Error::new(
-        std::io::ErrorKind::Other,
+    let error = fusion_supervisor::active_work::validate_peer_uid(Err(std::io::Error::other(
         "credentials unavailable",
     )))
     .unwrap_err();

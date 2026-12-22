@@ -23,6 +23,12 @@ for the current version.
 ## Unreleased
 
 ### Added
+- #232: promote agent-studio/cowork/cowork-web to fixed Core/T0, require
+  consumer-facing strict agent-studio UDS `ping` readiness after process start,
+  and fail closed on active, unavailable, or unsupported active-work inspection
+  before manual restart/drain/rollout. See `docs/agent-studio-recovery.md`.
+
+### Added
 - #168: size-based rotation for daemon logs (`log_rotate_max_mb`/`log_rotate_keep`/
   `log_rotate_paths`) — copy-truncate of the launchd StandardOutPath files every
   tick, keeping N `.N` snapshots (default 100MB / 3 backups).
