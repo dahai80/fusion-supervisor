@@ -44,10 +44,11 @@ pub struct StartJob {
     pub env: Vec<(String, String)>,
     pub timeout: u64,
     pub start_fn: ArcStartFn,
-    // issue #227: start-class jobs carry probe + port so a timeout can distinguish
-    // "foreground start.sh left a HEALTHY server running" (adopt, never kill) from
-    // "genuinely stuck start" (bounded failure). None on stop jobs = plain timeout error.
+    // issue #227: start-class jobs carry the registered readiness spec so timeout
+    // adoption cannot confuse a live TCP listener with consumer-facing UDS readiness.
+    // issue #232: port remains for compatibility with the bounded timeout contract.
     pub probe_fn: Option<ArcProbeFn>,
+    pub probe_spec: Option<ProbeSpec>,
     pub port: u16,
 }
 
@@ -59,26 +60,23 @@ impl StartJob {
         let verb = self.verb;
         let env = self.env.clone();
         let timeout = self.timeout;
-        let cmd = async move { start_fn(&svc, verb, &env) };
+        let cmd = tokio::task::spawn_blocking(move || start_fn(&svc, verb, &env));
         match tokio::time::timeout(std::time::Duration::from_secs(timeout), cmd).await {
-            Ok(r) => r,
+            Ok(joined) => joined.map_err(|e| anyhow::anyhow!("start task join failed: {e}"))?,
             Err(_) => {
                 // issue #227: foreground start.sh (exec's the server, never returns) hits this
                 // timeout while the server is already listening. Probe BEFORE declaring failure:
                 // a healthy listener means the script did its job — adopt it as a successful start
                 // instead of erroring into a restart loop that would kill the healthy server.
                 if verb == "start"
-                    && let (Some(probe), port) = (&self.probe_fn, self.port)
-                    && port > 0
+                    && let (Some(probe), Some(spec)) = (&self.probe_fn, &self.probe_spec)
+                    && matches!(probe(spec), ProbeResult::Healthy { .. })
                 {
-                    let spec = ProbeSpec::tcp(port);
-                    if matches!(probe(&spec), ProbeResult::Healthy { .. }) {
-                        tracing::info!(
-                            svc = %self.service,
-                            "start script still foreground at timeout but service is healthy — adopting (issue #227)"
-                        );
-                        return Ok(());
-                    }
+                    tracing::info!(
+                        svc = %self.service,
+                        "start script still foreground at timeout but service is healthy — adopting (issue #227)"
+                    );
+                    return Ok(());
                 }
                 tracing::warn!(svc = %self.service, verb, "exec timeout {timeout}s");
                 anyhow::bail!("{verb} timeout {timeout}s")
@@ -344,6 +342,8 @@ impl SupervisorCore {
                 // start half of restart/rollout invisible to tests)
                 let sf = start_fn.clone();
                 let name = d.name.clone();
+                let probe_name = name.clone();
+                let port = d.port;
                 // issue #187: same derivation as the production constructor — tests
                 // must see the real restart capability of each service, not a
                 // hardcoded "restart" (stop+start services take the two-phase flow)
@@ -351,7 +351,7 @@ impl SupervisorCore {
                 runner::ServiceRunner::new(
                     d,
                     &restart_cmd,
-                    move || pf(&ProbeSpec::tcp(0)),
+                    move || pf(&probe_map::probe_spec_for(&probe_name, port)),
                     move |verb: &str| sf(&name, verb, &[]),
                     policy::RestartPolicy::new(
                         cfg.restart_window_sec,
@@ -554,8 +554,9 @@ impl SupervisorCore {
                 // config problem no retry can fix — still marked terminal Failed (issue #90)
                 handles.push(tokio::spawn(async move {
                     let _permit = sem.acquire().await.unwrap();
-                    // Probe first: skip already healthy (R11: uses the injected probe_fn, not the real probe)
-                    let spec = ProbeSpec::tcp(d.port);
+                    // Probe first: skip already healthy only when the registered
+                    // consumer-facing readiness contract succeeds (issue #232).
+                    let spec = crate::probe_map::probe_spec_for(&d.name, d.port);
                     if matches!((probe_fn)(&spec), ProbeResult::Healthy { .. }) {
                         tracing::info!(svc = %d.name, "skip start (already up)");
                         return (d.name, true, Ok(()), false);
@@ -611,9 +612,8 @@ impl SupervisorCore {
                             }
                         },
                         Err(_) => {
-                            let spec = ProbeSpec::tcp(d.port);
-                            if d.port > 0
-                                && matches!((probe_fn)(&spec), ProbeResult::Healthy { .. })
+                            let spec = crate::probe_map::probe_spec_for(&d.name, d.port);
+                            if matches!((probe_fn)(&spec), ProbeResult::Healthy { .. })
                             {
                                 tracing::info!(svc = %d.name, "start script still foreground at timeout but service is healthy — adopting (issue #227)");
                                 return (d.name, false, Ok(()), false);
@@ -790,8 +790,9 @@ impl SupervisorCore {
         if crate::dep_map::native_pg_dep(&d.name) {
             self.ensure_native_pg().await;
         }
-        // Probe first: skip already healthy (avoid double start)
-        let spec = ProbeSpec::tcp(d.port);
+        // Probe first: skip already healthy only under the registered readiness
+        // contract; TCP health alone cannot establish agent-studio UDS readiness.
+        let spec = crate::probe_map::probe_spec_for(&d.name, d.port);
         if matches!((self.probe_fn)(&spec), ProbeResult::Healthy { .. }) {
             if let Some(r) = self.runners.iter_mut().find(|r| r.def.name == name) {
                 r.state = runner::State::Healthy;
@@ -835,6 +836,7 @@ impl SupervisorCore {
             timeout: self.cfg.start_timeout_sec,
             start_fn: self.start_fn.clone(),
             probe_fn: Some(self.probe_fn.clone()),
+            probe_spec: Some(spec),
             port: d.port,
         }))
     }
@@ -912,6 +914,7 @@ impl SupervisorCore {
             timeout: self.cfg.start_timeout_sec,
             start_fn: self.start_fn.clone(),
             probe_fn: None,
+            probe_spec: None,
             port: d.port,
         })
     }
@@ -1093,6 +1096,7 @@ impl SupervisorCore {
                 timeout: self.cfg.start_timeout_sec,
                 start_fn: self.start_fn.clone(),
                 probe_fn: None,
+                probe_spec: None,
                 port: self
                     .runners
                     .iter()
@@ -1151,6 +1155,12 @@ impl SupervisorCore {
         env.extend(crate::env_map::overlay_env_for(name));
         let timeout = self.cfg.start_timeout_sec;
         let start_fn = self.start_fn.clone();
+        let port = self
+            .runners
+            .iter()
+            .find(|r| r.def.name == name)
+            .map(|r| r.def.port)
+            .unwrap_or(0);
         Ok(vec![StartJob {
             service: name.to_string(),
             verb,
@@ -1158,12 +1168,8 @@ impl SupervisorCore {
             timeout,
             start_fn,
             probe_fn: Some(self.probe_fn.clone()),
-            port: self
-                .runners
-                .iter()
-                .find(|r| r.def.name == name)
-                .map(|r| r.def.port)
-                .unwrap_or(0),
+            probe_spec: Some(crate::probe_map::probe_spec_for(name, port)),
+            port,
         }])
     }
 
@@ -1535,6 +1541,22 @@ impl SupervisorCore {
                         return (name.clone(), runner::ExecOutcome::OperatorOwned);
                     }
                     let res = runner::run_start_verbs(&f, is_restart);
+                    // issue #232: agent-studio start can exit 0 after only finding a
+                    // live process ("already running"). Its consumer-facing UDS readiness,
+                    // not process presence or script output, is the recovery gate. Keep
+                    // ordinary services on their existing startup-grace/readiness cadence.
+                    let res = if name == "fusion-agent-studio" {
+                        res.and_then(|()| match probe() {
+                            crate::probe::ProbeResult::Healthy { .. } => Ok(()),
+                            crate::probe::ProbeResult::Unhealthy { reason } => {
+                                Err(anyhow::anyhow!(
+                                    "post-start readiness probe failed: {reason:?}"
+                                ))
+                            }
+                        })
+                    } else {
+                        res
+                    };
                     (name.clone(), runner::ExecOutcome::Ran(res))
                 })) {
                     Ok(pair) => pair,
@@ -3090,7 +3112,7 @@ fn real_probe_spec(s: &ProbeSpec) -> ProbeResult {
 mod tests {
     use super::*;
     use crate::manifest::{Layer, ServiceDef};
-    use crate::probe::ProbeResult;
+    use crate::probe::{ProbeKind, ProbeResult};
     use std::sync::{Arc, Mutex};
 
     // env-injection tests share env_map::tests::env_lock (a single global lock, avoiding double-lock races).
@@ -4052,6 +4074,252 @@ mod tests {
             core.runners[0].restart_after.is_some(),
             "Timeout during start_retry should keep the fast threshold and schedule a restart"
         );
+    }
+
+    #[tokio::test]
+    async fn test_issue232_recovery_noop_start_needs_post_exec_uds_ping() {
+        let probe_cell: Arc<Mutex<ProbeResult>> = Arc::new(Mutex::new(ProbeResult::Unhealthy {
+            reason: crate::probe::UnhealthyReason::UdsConnectFailed,
+        }));
+        let pc = probe_cell.clone();
+        let mut core = SupervisorCore::new_with_fns(
+            vec![def("fusion-agent-studio", Layer::Core, 11442)],
+            fake_cfg(),
+            move |_: &ProbeSpec| pc.lock().unwrap().clone(),
+            |_svc, _cmd, _env| Ok(()),
+        );
+        core.runners[0].def.repo_dir = "test-no-such-repo-232".into();
+        core.runners[0].state = runner::State::Unhealthy;
+        core.runners[0].fail_streak = 2;
+        core.drive(1000).await;
+        core.drive(1001).await;
+        assert!(
+            core.runners[0].restart_after.is_some(),
+            "process-only start success must retain bounded retry until strict UDS ping succeeds: state={:?} fail_streak={} start_retry={} exec_in_flight={}",
+            core.runners[0].state,
+            core.runners[0].fail_streak,
+            core.runners[0].start_retry,
+            core.runners[0].exec_in_flight,
+        );
+        assert!(!matches!(core.runners[0].state, runner::State::Healthy));
+        let count: i64 = core
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM event WHERE kind='AutoRestart'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "no-op start must not emit successful AutoRestart");
+        *probe_cell.lock().unwrap() = ProbeResult::Healthy { latency_ms: 3 };
+        core.drive(1001).await;
+        assert!(matches!(core.runners[0].state, runner::State::Healthy));
+    }
+
+    #[tokio::test]
+    async fn test_issue232_recovery_real_strict_uds_ping_becomes_healthy() {
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("fusion-studio.sock");
+            let path = socket.to_string_lossy().into_owned();
+            let _socket = crate::env_map::tests::EnvGuard::set("FUSION_STUDIO_SOCKET", &path);
+            let _socket_dir = crate::env_map::tests::EnvGuard::set("FUSION_SOCKET_DIR", "");
+            let replaced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let server_replaced = replaced.clone();
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let server = std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while std::time::Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            stream
+                                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                                .unwrap();
+                            let mut request = [0u8; 256];
+                            match std::io::Read::read(&mut stream, &mut request) {
+                                Ok(n) if n > 0 => {}
+                                Ok(_) | Err(_) => continue,
+                            }
+                            let reply: &[u8] =
+                                if server_replaced.load(std::sync::atomic::Ordering::SeqCst) {
+                                    br#"{"jsonrpc":"2.0","id":1,"result":{"pong":true}}
+"#
+                                } else {
+                                    br#"{"jsonrpc":"2.0","id":1,"result":{}}
+"#
+                                };
+                            if std::io::Write::write_all(&mut stream, reply).is_err() {
+                                continue;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => return,
+                    }
+                }
+            });
+            let mut cfg = fake_cfg();
+            cfg.db_path = dir.path().join("history.db");
+            let start_replaced = replaced.clone();
+            let mut core = SupervisorCore::new_with_fns(
+                vec![def("fusion-agent-studio", Layer::Core, 11442)],
+                cfg,
+                move |spec: &ProbeSpec| {
+                    assert!(matches!(spec.kind, ProbeKind::Uds));
+                    assert_eq!(spec.socket.as_deref(), Some("/tmp/fusion-studio.sock"));
+                    real_probe_spec(spec)
+                },
+                move |_svc, _cmd, _env| {
+                    start_replaced.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+            );
+            core.runners[0].def.repo_dir = "test-no-such-repo-232-real-uds".into();
+            core.runners[0].state = runner::State::Unhealthy;
+            core.runners[0].fail_streak = 2;
+            core.drive(1000).await;
+            assert!(core.runners[0].restart_after.is_some());
+            core.drive(1001).await;
+            assert!(replaced.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(matches!(core.runners[0].state, runner::State::Restarting));
+            core.drive(1002).await;
+            assert!(matches!(core.runners[0].state, runner::State::Healthy));
+            drop(core);
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_issue232_recovery_noop_start_honors_existing_retry_cap() {
+        let mut core = SupervisorCore::new_with_fns(
+            vec![def("fusion-agent-studio", Layer::Core, 11442)],
+            fake_cfg(),
+            |_| ProbeResult::Unhealthy {
+                reason: crate::probe::UnhealthyReason::UdsConnectFailed,
+            },
+            |_svc, _cmd, _env| Ok(()),
+        );
+        core.runners[0].def.repo_dir = "test-no-such-repo-232-retry-cap".into();
+        core.runners[0].state = runner::State::Unhealthy;
+        core.runners[0].fail_streak = 2;
+        let mut now = 1000;
+        for _ in 0..(runner::START_FAIL_CAP + 3) {
+            core.drive(now).await;
+            if matches!(core.runners[0].state, runner::State::Failed) {
+                break;
+            }
+            let Some(due) = core.runners[0].restart_after else {
+                panic!(
+                    "readiness failure should schedule retry: state={:?} start_fail_streak={} fail_streak={}",
+                    core.runners[0].state,
+                    core.runners[0].start_fail_streak,
+                    core.runners[0].fail_streak,
+                );
+            };
+            assert!(due >= now, "retry deadline must not move backwards");
+            now = due;
+        }
+        assert!(
+            matches!(core.runners[0].state, runner::State::Failed),
+            "repeated readiness failures must honor the existing start-fail cap"
+        );
+        assert_eq!(core.runners[0].start_fail_streak, runner::START_FAIL_CAP);
+        assert_eq!(core.runners[0].policy.crash_count(), 1);
+        let before = core.runners[0].start_fail_streak;
+        core.drive(now + 300).await;
+        assert_eq!(core.runners[0].start_fail_streak, before);
+        assert!(core.runners[0].restart_after.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_issue232_recovery_preserves_manual_stop_and_startup_grace() {
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cp = calls.clone();
+        let mut core = SupervisorCore::new_with_fns(
+            vec![def("fusion-agent-studio", Layer::Core, 11442)],
+            fake_cfg(),
+            |_| ProbeResult::Unhealthy {
+                reason: crate::probe::UnhealthyReason::UdsConnectFailed,
+            },
+            move |svc, cmd, _env| {
+                cp.lock().unwrap().push(format!("{svc}/{cmd}"));
+                Ok(())
+            },
+        );
+        core.runners[0].mark_stopped();
+        core.runners[0].fail_streak = runner::RESTART_FAIL_STREAK;
+        core.drive(1000).await;
+        core.drive(1001).await;
+        assert!(matches!(core.runners[0].state, runner::State::Stopped));
+        assert!(core.runners[0].pending_exec.is_none());
+        assert!(calls.lock().unwrap().is_empty());
+
+        core.runners[0].state = runner::State::Starting;
+        core.runners[0].startup_grace_secs = 90;
+        core.runners[0].set_boot_grace(2000);
+        core.runners[0].fail_streak = 0;
+        core.drive(2001).await;
+        core.drive(2002).await;
+        assert!(matches!(core.runners[0].state, runner::State::Starting));
+        assert_eq!(core.runners[0].fail_streak, 0);
+        assert!(core.runners[0].restart_after.is_none());
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_issue232_recovery_cowork_uses_registered_http_readiness() {
+        for (svc, port) in [("fusion-cowork", 11438), ("fusion-cowork-web", 11461)] {
+            let probe_cell: Arc<Mutex<ProbeResult>> =
+                Arc::new(Mutex::new(ProbeResult::Unhealthy {
+                    reason: crate::probe::UnhealthyReason::ConnectionRefused,
+                }));
+            let pc = probe_cell.clone();
+            let seen: Arc<Mutex<Vec<ProbeSpec>>> = Arc::new(Mutex::new(Vec::new()));
+            let sp = seen.clone();
+            let mut core = SupervisorCore::new_with_fns(
+                vec![def(svc, Layer::Core, port)],
+                fake_cfg(),
+                move |spec: &ProbeSpec| {
+                    sp.lock().unwrap().push(spec.clone());
+                    pc.lock().unwrap().clone()
+                },
+                |_svc, _cmd, _env| Ok(()),
+            );
+            core.runners[0].def.repo_dir = format!("test-no-such-repo-232-{svc}");
+            core.runners[0].state = runner::State::Unhealthy;
+            core.runners[0].fail_streak = 2;
+            core.drive(1000).await;
+            core.drive(1001).await;
+            assert!(matches!(core.runners[0].state, runner::State::Restarting));
+            *probe_cell.lock().unwrap() = ProbeResult::Healthy { latency_ms: 3 };
+            core.drive(1002).await;
+            assert!(matches!(core.runners[0].state, runner::State::Healthy));
+            let specs = seen.lock().unwrap();
+            assert!(!specs.is_empty());
+            assert!(
+                specs
+                    .iter()
+                    .all(|spec| matches!(spec.kind, ProbeKind::Http))
+            );
+            assert!(specs.iter().all(|spec| spec.port == port));
+            assert!(
+                specs
+                    .iter()
+                    .all(|spec| spec.path.as_deref() == Some("/health"))
+            );
+            assert!(
+                specs
+                    .iter()
+                    .all(|spec| spec.service.as_deref() == Some(svc))
+            );
+        }
     }
 
     // issue #112: after a successful auto-recovery start, an AutoRestart audit event must be recorded (with old/new pid),
@@ -5864,15 +6132,20 @@ mod tests {
             .unwrap();
         core.up_boot_set().await.unwrap();
         let got: Vec<String> = calls.lock().unwrap().clone();
-        // Order: layer order (fixed/layer) — mlx, gateway (Core), rag (Platform)
-        assert_eq!(
-            got,
-            vec![
-                "fusion-mlx/start",
-                "fusion-gateway/start",
-                "fusion-rag/start"
-            ]
-        );
+        let rag_index = got
+            .iter()
+            .position(|s| s == "fusion-rag/start")
+            .expect("fusion-rag starts exactly once");
+        assert_eq!(got.iter().filter(|s| *s == "fusion-rag/start").count(), 1);
+        for core_service in ["fusion-mlx/start", "fusion-gateway/start"] {
+            assert_eq!(got.iter().filter(|s| *s == core_service).count(), 1);
+            let index = got
+                .iter()
+                .position(|s| s == core_service)
+                .expect("Core service started");
+            assert!(index < rag_index, "Core must finish before Platform");
+        }
+        // Same-layer starts are concurrent; only the layer boundary is deterministic.
         // health (T2, no pin) does not participate
         assert!(!got.iter().any(|s| s.starts_with("fusion-health")));
     }
@@ -6045,7 +6318,7 @@ mod tests {
     // those failing probing stay Stopped; idempotent, a second round adds nothing
     #[tokio::test]
     async fn test_reconcile_on_boot_adopts_live_services() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::AtomicUsize;
         let defs = vec![
             def("fusion-cowork-web", Layer::App, 11461),
             def("fusion-health", Layer::Domain, 11471),
@@ -6057,7 +6330,7 @@ mod tests {
             fake_cfg(),
             move |_spec: &crate::probe::ProbeSpec| {
                 // The 1st runner (cowork-web) passes probing, the 2nd (health) refuses connection
-                if n_p.fetch_add(1, Ordering::SeqCst) == 0 {
+                if n_p.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                     ProbeResult::Healthy { latency_ms: 1 }
                 } else {
                     ProbeResult::Unhealthy {
@@ -6458,6 +6731,153 @@ mod tests {
     // up_native must (a) not hold the core lock past start_timeout_sec and (b) adopt a
     // service whose port turned Healthy during the timeout window instead of scheduling
     // a retryable failure that would restart-loop a live server.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_issue232_recovery_start_timeout_uses_registered_uds_not_tcp() {
+        let _ck = crate::env_map::tests::EnvGuard::set("FUSION_CLIENT_KEY", "ck-232-timeout");
+        let seen = Arc::new(Mutex::new(Vec::<ProbeKind>::new()));
+        let sp = seen.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let rr = release_rx.clone();
+        let mut core = SupervisorCore::new_with_fns(
+            vec![def("fusion-agent-studio", Layer::Core, 11442)],
+            fake_cfg(),
+            move |spec| {
+                sp.lock().unwrap().push(spec.kind);
+                match spec.kind {
+                    ProbeKind::Tcp => ProbeResult::Healthy { latency_ms: 1 },
+                    ProbeKind::Uds => ProbeResult::Unhealthy {
+                        reason: crate::probe::UnhealthyReason::UdsConnectFailed,
+                    },
+                    _ => ProbeResult::Unhealthy {
+                        reason: crate::probe::UnhealthyReason::ConnectionRefused,
+                    },
+                }
+            },
+            move |_svc, _verb, _env| {
+                let _ = started_tx.send(());
+                let _ = rr.lock().unwrap().recv();
+                Ok(())
+            },
+        );
+        let mut job = core
+            .prepare_up_one("fusion-agent-studio")
+            .await
+            .unwrap()
+            .unwrap();
+        job.timeout = 1;
+        let run = tokio::spawn(async move { job.run().await });
+        let started = tokio::task::spawn_blocking(move || started_rx.recv());
+        tokio::time::timeout(std::time::Duration::from_secs(3), started)
+            .await
+            .expect("start closure should begin")
+            .unwrap()
+            .unwrap();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+            .await
+            .expect("job should return at its timeout")
+            .unwrap()
+            .unwrap_err();
+        let _ = release_tx.send(());
+        assert!(err.to_string().contains("timeout"), "{err}");
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().any(|kind| matches!(kind, ProbeKind::Uds))
+                && seen.iter().all(|kind| !matches!(kind, ProbeKind::Tcp)),
+            "timeout adoption must use registered UDS readiness, got {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue232_recovery_up_one_tcp_health_does_not_skip_strict_uds() {
+        let _ck = crate::env_map::tests::EnvGuard::set("FUSION_CLIENT_KEY", "ck-232-up");
+        let seen = Arc::new(Mutex::new(Vec::<ProbeKind>::new()));
+        let sp = seen.clone();
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cp = calls.clone();
+        let mut core = SupervisorCore::new_with_fns(
+            vec![def("fusion-agent-studio", Layer::Core, 11442)],
+            fake_cfg(),
+            move |spec| {
+                sp.lock().unwrap().push(spec.kind);
+                match spec.kind {
+                    ProbeKind::Tcp => ProbeResult::Healthy { latency_ms: 1 },
+                    ProbeKind::Uds => ProbeResult::Unhealthy {
+                        reason: crate::probe::UnhealthyReason::UdsConnectFailed,
+                    },
+                    _ => ProbeResult::Unhealthy {
+                        reason: crate::probe::UnhealthyReason::ConnectionRefused,
+                    },
+                }
+            },
+            move |_svc, verb, _env| {
+                cp.lock().unwrap().push(verb.to_string());
+                Ok(())
+            },
+        );
+        let job = core.prepare_up_one("fusion-agent-studio").await.unwrap();
+        assert!(
+            job.is_some(),
+            "TCP health alone must not skip strict UDS startup"
+        );
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().any(|kind| matches!(kind, ProbeKind::Uds))
+                && seen.iter().all(|kind| !matches!(kind, ProbeKind::Tcp))
+        );
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_issue232_recovery_up_all_timeout_uses_registered_uds_not_tcp() {
+        let _ck = crate::env_map::tests::EnvGuard::set("FUSION_CLIENT_KEY", "ck-232-all");
+        let seen = Arc::new(Mutex::new(Vec::<ProbeKind>::new()));
+        let sp = seen.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let rr = release_rx.clone();
+        let mut core = SupervisorCore::new_with_fns(
+            vec![def("fusion-agent-studio", Layer::Core, 11442)],
+            fake_cfg(),
+            move |spec| {
+                sp.lock().unwrap().push(spec.kind);
+                match spec.kind {
+                    ProbeKind::Tcp => ProbeResult::Healthy { latency_ms: 1 },
+                    ProbeKind::Uds => ProbeResult::Unhealthy {
+                        reason: crate::probe::UnhealthyReason::UdsConnectFailed,
+                    },
+                    _ => ProbeResult::Unhealthy {
+                        reason: crate::probe::UnhealthyReason::ConnectionRefused,
+                    },
+                }
+            },
+            move |_svc, verb, _env| {
+                if verb == "start" {
+                    let _ = started_tx.send(());
+                    let _ = rr.lock().unwrap().recv();
+                }
+                Ok(())
+            },
+        );
+        core.runners[0].def.repo_dir = "test-no-such-repo-232-all".into();
+        let up = tokio::spawn(async move { core.up_all().await });
+        let started = tokio::task::spawn_blocking(move || started_rx.recv());
+        started.await.unwrap().unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        up.await.unwrap().unwrap();
+        let _ = release_tx.send(());
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().any(|kind| matches!(kind, ProbeKind::Uds))
+                && seen.iter().all(|kind| !matches!(kind, ProbeKind::Tcp)),
+            "up_all startup and timeout adoption must use UDS, got {seen:?}"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn test_issue227_foreground_start_timeout_adopts_healthy() {
         let _ck = crate::env_map::tests::EnvGuard::set("FUSION_CLIENT_KEY", "ck-227");

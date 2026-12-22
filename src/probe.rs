@@ -12,6 +12,9 @@ pub enum ProbeKind {
 
 #[derive(Debug, Clone)]
 pub struct ProbeSpec {
+    // issue #232: identifies consumer-facing readiness contracts. The service name
+    // selects strict agent-studio validation without changing generic UDS services.
+    pub service: Option<String>,
     pub kind: ProbeKind,
     pub port: u16,
     pub path: Option<String>,
@@ -32,6 +35,7 @@ pub struct ProbeSpec {
 impl ProbeSpec {
     pub fn http(port: u16, path: &str) -> Self {
         Self {
+            service: None,
             kind: ProbeKind::Http,
             port,
             path: Some(path.to_string()),
@@ -50,6 +54,7 @@ impl ProbeSpec {
     }
     pub fn uds(socket: &str) -> Self {
         Self {
+            service: None,
             kind: ProbeKind::Uds,
             port: 0,
             path: None,
@@ -66,8 +71,17 @@ impl ProbeSpec {
             ..Self::uds(socket)
         }
     }
+    // issue #232: agent-studio readiness is a successful JSON-RPC ping on its
+    // resolved UDS. HTTP health or a live process alone is not consumer readiness.
+    pub fn agent_studio_uds(socket: &str) -> Self {
+        Self {
+            service: Some("fusion-agent-studio".to_string()),
+            ..Self::uds(socket)
+        }
+    }
     pub fn tcp(port: u16) -> Self {
         Self {
+            service: None,
             kind: ProbeKind::Tcp,
             port,
             path: None,
@@ -82,6 +96,7 @@ impl ProbeSpec {
     // alive = the process in the start.sh-owned pidfile still exists.
     pub fn pidfile(path: &str) -> Self {
         Self {
+            service: None,
             kind: ProbeKind::PidFile,
             port: 0,
             path: None,
@@ -276,6 +291,35 @@ async fn probe_uds(spec: &ProbeSpec) -> ProbeResult {
 
 // issue #230: expand a leading `~/` against HOME so a UDS socket path can be declared
 // with the same convention as the #160 pidfile probe. Absolute paths pass through.
+// issue #232: resolve agent-studio's socket with the same precedence as upstream
+// start.sh. Injected lookup keeps precedence testable and probing side-effect free:
+// never create directories, chmod, unlink, or recreate a live daemon's socket.
+pub fn resolve_agent_studio_socket<F>(get: F) -> std::path::PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let trimmed = |key: &str| {
+        get(key)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let expand = |raw: &str| {
+        if let Some(rest) = raw.strip_prefix("~/")
+            && let Some(home) = trimmed("HOME")
+        {
+            return format!("{home}/{rest}");
+        }
+        raw.to_string()
+    };
+    if let Some(raw) = trimmed("FUSION_STUDIO_SOCKET") {
+        return std::path::PathBuf::from(expand(&raw));
+    }
+    if let Some(dir) = trimmed("FUSION_SOCKET_DIR") {
+        return std::path::PathBuf::from(expand(&dir)).join("fusion-studio.sock");
+    }
+    std::path::PathBuf::from("/tmp/fusion-studio.sock")
+}
+
 fn expand_uds_socket(raw: &str) -> String {
     if let Some(rest) = raw.strip_prefix("~/")
         && let Ok(home) = std::env::var("HOME")
@@ -290,7 +334,21 @@ async fn probe_uds_unix(spec: &ProbeSpec) -> ProbeResult {
     let raw = spec.socket.as_deref().unwrap_or("/tmp/fusion-sv.sock");
     // issue #230: harness socket is declared with a `~` prefix — expand against HOME
     // (same convention as the #160 pidfile probe) so the path resolves at probe time.
-    let sock = expand_uds_socket(raw);
+    let sock = if spec.service.as_deref() == Some("fusion-agent-studio") {
+        let raw = spec.socket.as_deref().unwrap_or("/tmp/fusion-studio.sock");
+        // issue #232: an explicit non-default socket (isolated tests, operator override)
+        // wins. The table's default sentinel means "resolve the upstream environment
+        // precedence now" so daemon-side overrides are honored without mutating files.
+        if raw == "/tmp/fusion-studio.sock" {
+            resolve_agent_studio_socket(|key| std::env::var(key).ok())
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            expand_uds_socket(raw)
+        }
+    } else {
+        expand_uds_socket(raw)
+    };
     let conn = tokio::time::timeout(
         spec.effective_timeout(),
         tokio::net::UnixStream::connect(&sock),
@@ -319,17 +377,75 @@ async fn probe_uds_unix(spec: &ProbeSpec) -> ProbeResult {
     let method = spec.method.as_deref().unwrap_or("ping");
     let req = format!("{{\"jsonrpc\":\"2.0\",\"method\":\"{method}\",\"id\":1}}\n");
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    if stream.write_all(req.as_bytes()).await.is_err() {
+    let strict_agent_studio = spec.service.as_deref() == Some("fusion-agent-studio");
+    if !matches!(
+        tokio::time::timeout(spec.effective_timeout(), stream.write_all(req.as_bytes())).await,
+        Ok(Ok(()))
+    ) {
         return ProbeResult::Unhealthy {
-            reason: UnhealthyReason::UdsBadReply,
+            reason: if strict_agent_studio {
+                UnhealthyReason::Timeout
+            } else {
+                UnhealthyReason::UdsBadReply
+            },
         };
     }
     let mut buf = [0u8; 512];
     match tokio::time::timeout(spec.effective_timeout(), stream.read(&mut buf)).await {
-        // any non-empty reply (result/error both count) = daemon dispatch alive
-        Ok(Ok(n)) if n > 0 => ProbeResult::Healthy { latency_ms: 0 },
-        _ => ProbeResult::Unhealthy {
+        Ok(Ok(n)) if n > 0 => {
+            if strict_agent_studio {
+                let mut response = Vec::with_capacity(n);
+                response.extend_from_slice(&buf[..n]);
+                while !response.contains(&b'\n') && response.len() <= 4096 {
+                    match tokio::time::timeout(spec.effective_timeout(), stream.read(&mut buf))
+                        .await
+                    {
+                        Ok(Ok(n)) if n > 0 => {
+                            response.extend_from_slice(&buf[..n]);
+                        }
+                        Ok(Ok(_)) | Ok(Err(_)) | Err(_) => break,
+                    }
+                }
+                let Some(newline) = response.iter().position(|byte| *byte == b'\n') else {
+                    tracing::debug!(sock = %sock, "agent-studio UDS reply incomplete or oversized");
+                    return ProbeResult::Unhealthy {
+                        reason: UnhealthyReason::UdsBadReply,
+                    };
+                };
+                let ready = serde_json::from_slice::<serde_json::Value>(&response[..newline])
+                    .ok()
+                    .is_some_and(|reply| {
+                        reply.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0")
+                            && reply.get("id").and_then(|v| v.as_i64()) == Some(1)
+                            && reply
+                                .get("result")
+                                .and_then(|v| v.get("pong"))
+                                .and_then(|v| v.as_bool())
+                                == Some(true)
+                    });
+                if ready {
+                    ProbeResult::Healthy { latency_ms: 0 }
+                } else {
+                    tracing::debug!(sock = %sock, "agent-studio UDS ping unsuccessful");
+                    ProbeResult::Unhealthy {
+                        reason: UnhealthyReason::UdsBadReply,
+                    }
+                }
+            } else {
+                ProbeResult::Healthy { latency_ms: 0 }
+            }
+        }
+        Ok(Ok(_)) | Ok(Err(_)) => ProbeResult::Unhealthy {
             reason: UnhealthyReason::UdsBadReply,
+        },
+        Err(_) => ProbeResult::Unhealthy {
+            // issue #232: only agent-studio distinguishes a silent peer as Timeout;
+            // generic UDS services retain the established UdsBadReply classification.
+            reason: if strict_agent_studio {
+                UnhealthyReason::Timeout
+            } else {
+                UnhealthyReason::UdsBadReply
+            },
         },
     }
 }
@@ -439,6 +555,203 @@ mod tests {
         // non-overriding constructors unaffected
         assert_eq!(ProbeSpec::tcp(1).timeout, None);
         assert_eq!(ProbeSpec::uds("/tmp/x.sock").timeout, None);
+    }
+
+    #[test]
+    fn test_issue232_uds_socket_precedence_and_no_filesystem_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let get = |key: &str| match key {
+            "FUSION_STUDIO_SOCKET" => Some("  ~/studio/custom.sock  ".to_string()),
+            "FUSION_SOCKET_DIR" => Some("  /tmp/ignored  ".to_string()),
+            "HOME" => Some(dir.path().to_string_lossy().into_owned()),
+            _ => None,
+        };
+        let path = resolve_agent_studio_socket(get);
+        assert_eq!(path, dir.path().join("studio/custom.sock"));
+        assert!(!dir.path().join("studio").exists());
+        assert!(!path.exists());
+
+        let get = |key: &str| match key {
+            "FUSION_STUDIO_SOCKET" => Some("   ".to_string()),
+            "FUSION_SOCKET_DIR" => Some("  /tmp/fusion-studio-test  ".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_agent_studio_socket(get),
+            std::path::PathBuf::from("/tmp/fusion-studio-test/fusion-studio.sock")
+        );
+        assert!(!std::path::Path::new("/tmp/fusion-studio-test").exists());
+        assert_eq!(
+            resolve_agent_studio_socket(|_| None),
+            std::path::PathBuf::from("/tmp/fusion-studio.sock")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue232_uds_strict_ping_response_matrix() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        let cases = [
+            (
+                "success",
+                Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"pong\":true}}\n"),
+                true,
+            ),
+            (
+                "json_rpc_error",
+                Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601}}\n"),
+                false,
+            ),
+            (
+                "wrong_id",
+                Some("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"pong\":true}}\n"),
+                false,
+            ),
+            (
+                "missing_pong",
+                Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ready\":true}}\n"),
+                false,
+            ),
+            (
+                "false_pong",
+                Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"pong\":false}}\n"),
+                false,
+            ),
+            ("malformed_bytes", Some("not-json\n"), false),
+        ];
+        for (name, reply, healthy) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("studio.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            let reply = reply.map(str::to_string);
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut request)
+                    .unwrap();
+                if let Some(reply) = reply {
+                    stream.write_all(reply.as_bytes()).unwrap();
+                }
+            });
+            let result = probe_uds_unix(&ProbeSpec::agent_studio_uds(sock.to_str().unwrap())).await;
+            assert_eq!(
+                matches!(result, ProbeResult::Healthy { .. }),
+                healthy,
+                "{name}"
+            );
+            if !healthy {
+                let ProbeResult::Unhealthy { reason } = result else {
+                    unreachable!()
+                };
+                assert!(reason.restart_eligible(), "{name}");
+            }
+            server.join().unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.sock");
+        let result = probe_uds_unix(&ProbeSpec::agent_studio_uds(missing.to_str().unwrap())).await;
+        let ProbeResult::Unhealthy { reason } = result else {
+            panic!("missing UDS must be unhealthy")
+        };
+        assert_eq!(reason, UnhealthyReason::UdsConnectFailed);
+        assert!(reason.restart_eligible());
+    }
+
+    #[tokio::test]
+    async fn test_issue232_uds_fragmented_valid_pong_is_healthy() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("fragmented.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut request)
+                .unwrap();
+            stream.write_all(b"{\"jsonrpc\":\"2.0\",").unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+            stream.write_all(b"\"id\":1,").unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+            stream.write_all(b"\"result\":{\"pong\":true}}\n").unwrap();
+        });
+        let result = probe_uds_unix(&ProbeSpec::agent_studio_uds(sock.to_str().unwrap())).await;
+        server.join().unwrap();
+        assert!(
+            matches!(result, ProbeResult::Healthy { .. }),
+            "fragmented valid pong must be healthy, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue232_uds_oversized_unterminated_reply_is_rejected() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("oversized.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut request)
+                .unwrap();
+            let chunk = vec![b' '; 4096];
+            for _ in 0..16 {
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let result = probe_uds_unix(&ProbeSpec::agent_studio_uds(sock.to_str().unwrap())).await;
+        server.join().unwrap();
+        let ProbeResult::Unhealthy { reason } = result else {
+            panic!("oversized reply must be unhealthy")
+        };
+        assert_eq!(reason, UnhealthyReason::UdsBadReply);
+    }
+
+    #[tokio::test]
+    async fn test_issue232_uds_timeout_and_healthy_http_are_not_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("silent.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        });
+        let mut spec = ProbeSpec::agent_studio_uds(sock.to_str().unwrap());
+        spec.timeout = Some(Duration::from_millis(50));
+        let result = probe_uds_unix(&spec).await;
+        let ProbeResult::Unhealthy { reason } = result else {
+            panic!("silent UDS must be unhealthy")
+        };
+        assert!(reason.restart_eligible());
+        server.await.unwrap();
+
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = http.local_addr().unwrap().port();
+        let http_server = tokio::spawn(async move {
+            let (mut stream, _) = http.accept().await.unwrap();
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = [0_u8; 512];
+            let _ = stream.read(&mut buf).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+        assert!(matches!(
+            probe(&ProbeSpec::http(port, "/health")).await,
+            ProbeResult::Healthy { .. }
+        ));
+        http_server.await.unwrap();
+        let result = probe_uds_unix(&ProbeSpec::agent_studio_uds(sock.to_str().unwrap())).await;
+        assert!(matches!(result, ProbeResult::Unhealthy { .. }));
     }
 
     #[test]

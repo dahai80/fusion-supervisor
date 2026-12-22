@@ -81,7 +81,10 @@ fn build_table() -> HashMap<&'static str, ProbeSpec> {
         "fusion-plugins-ecosystem-console",
         ProbeSpec::http(8795, "/health"),
     );
-    m.insert("fusion-agent-studio", ProbeSpec::http(11442, "/health"));
+    m.insert(
+        "fusion-agent-studio",
+        ProbeSpec::agent_studio_uds("/tmp/fusion-studio.sock"),
+    );
     // issue #88: fusion-security public health endpoint (start.sh header comment: auth exempt), better than the TCP fallback
     // (both /health and /api/v1/health sit behind auth and return 401 forever, unusable as probe paths)
     m.insert(
@@ -150,7 +153,9 @@ static DEGRADED_SEEN: OnceLock<std::sync::Mutex<std::collections::HashSet<String
 pub fn probe_spec_for(name: &str, port: u16) -> ProbeSpec {
     let table = TABLE.get_or_init(build_table);
     if let Some(spec) = table.get(name) {
-        return spec.clone();
+        let mut spec = spec.clone();
+        spec.service = Some(name.to_string());
+        return spec;
     }
     // Fallback: TCP port reachable (weakest probe, path unconfirmed) — log one
     // info on first occurrence, silent afterwards
@@ -174,6 +179,9 @@ pub fn restart_cmd_for(name: &str) -> &'static str {
     // issue #181: ai-family / ai-trysuite conditions removed with the de-managed
     // business/ ai-* fleet (no runner, restart never called for them)
     if name == "fusion-store"
+        // issue #232: agent-studio start can be a process-only no-op when UDS is
+        // absent. Recovery must replace the process through the bounded stop+start flow.
+        || name == "fusion-agent-studio"
         // issue #89: fusion-design start.sh only has start|stop|status|log, no restart
         || name == "fusion-design"
         // issue #216: fusion-event start.sh only has start|stop|status|log|doctor|install|uninstall, no restart
@@ -197,6 +205,17 @@ pub fn start_sh_path(repo_dir: &str) -> PathBuf {
 mod tests {
     use super::*;
     use crate::probe::ProbeKind;
+
+    #[test]
+    fn test_issue232_cowork_health_and_agent_studio_replacement() {
+        for (name, port) in [("fusion-cowork", 11438), ("fusion-cowork-web", 11461)] {
+            let spec = probe_spec_for(name, port);
+            assert!(matches!(spec.kind, ProbeKind::Http));
+            assert_eq!(spec.port, port);
+            assert_eq!(spec.path.as_deref(), Some("/health"));
+        }
+        assert_eq!(restart_cmd_for("fusion-agent-studio"), "stop+start");
+    }
 
     #[test]
     fn test_probe_spec_known_http() {
@@ -493,7 +512,6 @@ mod tests {
             ("fusion-cowork-web", 11461),
             ("fusion-trainer-bridge", 8790),
             ("fusion-plugins-ecosystem-console", 8795),
-            ("fusion-agent-studio", 11442),
         ] {
             let s = probe_spec_for(name, port);
             assert!(
@@ -506,5 +524,12 @@ mod tests {
                 "{name} path should be /health"
             );
         }
+        // issue #232: agent-studio readiness is its consumer-facing UDS JSON-RPC
+        // ping, not an independent HTTP health endpoint.
+        let s = probe_spec_for("fusion-agent-studio", 11442);
+        assert!(matches!(s.kind, ProbeKind::Uds));
+        assert_eq!(s.service.as_deref(), Some("fusion-agent-studio"));
+        assert_eq!(s.socket.as_deref(), Some("/tmp/fusion-studio.sock"));
+        assert_eq!(s.method, None);
     }
 }

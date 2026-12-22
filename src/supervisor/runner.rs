@@ -811,6 +811,24 @@ impl ServiceRunner {
         self.exec_in_flight = false;
         let old_pid = self.pending_old_pid.take();
         match res {
+            // issue #232: keep the existing start-retry curve. A successful start
+            // script without a successful readiness probe is not a restart success.
+            Err(e)
+                if e.to_string()
+                    .starts_with("post-start readiness probe failed:") =>
+            {
+                let detail = e.to_string();
+                tracing::warn!(svc = %self.def.name, err = %detail, "start process succeeded but readiness did not");
+                self.mark_start_failed(&detail, now_ts);
+                let _ = alerter
+                    .alert(Alert {
+                        service: self.def.name.clone(),
+                        kind: AlertKind::RestartFailed,
+                        detail,
+                        ts: now_ts,
+                    })
+                    .await;
+            }
             Err(e) => {
                 let detail = e.to_string();
                 // issue #47: exit 78 (EX_CONFIG) = config-fatal, restart cannot help —
