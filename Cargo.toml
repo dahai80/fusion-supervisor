@@ -33,6 +33,7 @@ toml = "0.8"
 indexmap = { version = "2", features = ["serde"] }
 # issue #10: 备份 gzip 压缩 pg_dumpall 输出
 flate2 = "1"
+tokio-util = { version = "0.7", features = ["rt"] }
 # issue #137: daily_at 本地时刻换算 (localtime_r), 不为此引入 chrono
 libc = "0.2"
 

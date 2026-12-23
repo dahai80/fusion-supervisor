@@ -187,3 +187,466 @@ mod tests {
         assert_ne!(a, b);
     }
 }
+
+// issue #TODO: local BoxFuture alias — identical to futures::future::BoxFuture.
+// The workspace has futures only as a transitive dep; promoting it for one type
+// alias is not worth the direct dependency (minimal-dep stance).
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+// ---- issue #TODO: registry + executor --------------------------------------
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone)]
+pub struct TaskContext {
+    pub task_id: String,
+    pub cancel: CancellationToken,
+    pub span: tracing::Span,
+}
+
+type ActionFn = Box<dyn Fn(TaskContext) -> BoxFuture<'static, Result<()>> + Send>;
+
+// One step of an operation task. `action` runs with retry+timeout; `rollback`
+// runs only if `action` ever completed successfully, in reverse order, when a
+// later step fails or the task is canceled.
+pub struct SubTask {
+    pub name: &'static str,
+    pub retry: u32,
+    pub timeout: Duration,
+    pub action: ActionFn,
+    pub rollback: Option<Box<dyn Fn(TaskContext) -> BoxFuture<'static, Result<()>> + Send>>,
+}
+
+impl Default for SubTask {
+    fn default() -> Self {
+        SubTask {
+            name: "step",
+            retry: 0,
+            timeout: Duration::from_secs(30 * 60),
+            action: Box::new(|_| Box::pin(async { Ok(()) })),
+            rollback: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for SubTask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubTask")
+            .field("name", &self.name)
+            .field("retry", &self.retry)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SubTask {
+    pub fn new(
+        name: &'static str,
+        action: impl Fn(TaskContext) -> BoxFuture<'static, Result<()>> + Send + 'static,
+    ) -> Self {
+        SubTask {
+            name,
+            action: Box::new(action),
+            ..Default::default()
+        }
+    }
+
+    pub fn with_rollback(
+        mut self,
+        rollback: impl Fn(TaskContext) -> BoxFuture<'static, Result<()>> + Send + 'static,
+    ) -> Self {
+        self.rollback = Some(Box::new(rollback));
+        self
+    }
+
+    pub fn with_retry(mut self, retry: u32) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+}
+
+// In-memory cancel registry: task_id → CancellationToken. Only live tasks are
+// registered; cancel() on an unknown/completed id returns false.
+pub struct TaskRegistry {
+    inner: std::sync::Mutex<HashMap<String, CancellationToken>>,
+}
+
+impl Default for TaskRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TaskRegistry {
+    pub fn new() -> Self {
+        TaskRegistry {
+            inner: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn register(&self, id: &str, token: CancellationToken) {
+        self.inner.lock().unwrap().insert(id.to_string(), token);
+    }
+
+    pub fn unregister(&self, id: &str) {
+        self.inner.lock().unwrap().remove(id);
+    }
+
+    pub fn token_for(&self, id: &str) -> Option<CancellationToken> {
+        self.inner.lock().unwrap().get(id).cloned()
+    }
+
+    pub fn cancel(&self, id: &str) -> bool {
+        match self.inner.lock().unwrap().get(id) {
+            Some(token) => {
+                token.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+// Run one operation task end-to-end: create the row, then execute.
+pub async fn run_task(
+    store: Arc<crate::store::HistoryStore>,
+    registry: Arc<TaskRegistry>,
+    name: &str,
+    operate: &str,
+    resource: &str,
+    subtasks: Vec<SubTask>,
+) -> Result<String> {
+    let id = new_task_id();
+    let now = now_epoch_secs();
+    store.create_task(&OperationTaskRow {
+        id: id.clone(),
+        name: name.to_string(),
+        operate: operate.to_string(),
+        resource: resource.to_string(),
+        status: TaskStatus::Executing,
+        current_step: None,
+        error_msg: None,
+        log_file: None,
+        resource_id: None,
+        created_at: now,
+        updated_at: now,
+        ended_at: None,
+    })?;
+    run_task_registered(store, registry, &id, name, operate, resource, subtasks).await
+}
+
+// Execute subtasks for a pre-created (Executing) task row. Split out so tests
+// can drive cancellation with an externally held token against a known id.
+pub async fn run_task_registered(
+    store: Arc<crate::store::HistoryStore>,
+    registry: Arc<TaskRegistry>,
+    id: &str,
+    _name: &str,
+    _operate: &str,
+    _resource: &str,
+    subtasks: Vec<SubTask>,
+) -> Result<String> {
+    let id = id.to_string();
+    let cancel = registry
+        .token_for(&id)
+        .unwrap_or_else(CancellationToken::new);
+    let span = tracing::info_span!("op_task", task = %id);
+    let ctx = TaskContext {
+        task_id: id.clone(),
+        cancel: cancel.clone(),
+        span: span.clone(),
+    };
+
+    let mut completed_rollback_steps: Vec<(&'static str, Option<ActionFn>)> = Vec::new();
+    let mut last_step_name: Option<&'static str> = None;
+    let mut outcome: Option<(TaskStatus, String)> = None; // (status, message)
+
+    for st in subtasks {
+        if cancel.is_cancelled() {
+            outcome = Some((TaskStatus::Canceled, "canceled between steps".to_string()));
+            break;
+        }
+        let _enter = span.enter();
+        tracing::info!(step = st.name, "task step start");
+        store.update_task(&id, |r| r.current_step = Some(st.name.to_string()))?;
+
+        let mut attempt: u32 = 0;
+        let step_result = loop {
+            // Action is Fn (idempotent ops: drain/stop/start/probe) so retry
+            // attempts can re-invoke it.
+            let attempt_res = tokio::time::timeout(st.timeout, (st.action)(ctx.clone())).await;
+            match attempt_res {
+                Ok(Ok(())) => break Ok(()),
+                Ok(Err(e)) => {
+                    if attempt < st.retry {
+                        attempt += 1;
+                        tracing::warn!(step = st.name, attempt, err = %e, "task step retry");
+                        continue;
+                    }
+                    break Err(e);
+                }
+                Err(_) => {
+                    let e = anyhow::anyhow!("step {} timed out after {:?}", st.name, st.timeout);
+                    if attempt < st.retry {
+                        attempt += 1;
+                        tracing::warn!(step = st.name, attempt, "task step retry after timeout");
+                        continue;
+                    }
+                    break Err(e);
+                }
+            }
+        };
+
+        if let Err(e) = step_result {
+            tracing::error!(step = st.name, err = %e, "task step failed");
+            outcome = Some((TaskStatus::Failed, format!("step {}: {}", st.name, e)));
+            break;
+        }
+        last_step_name = Some(st.name);
+        completed_rollback_steps.push((st.name, st.rollback));
+    }
+
+    registry.unregister(&id);
+
+    // Cancellation between steps still rolls back what completed.
+    let (status, message) = outcome.unwrap_or((TaskStatus::Success, String::new()));
+    if status != TaskStatus::Success {
+        for (step_name, rollback) in completed_rollback_steps.drain(..).rev() {
+            let Some(rb) = rollback else { continue };
+            let rb_id = id.clone();
+            let rb_store = store.clone();
+            let res = rb(TaskContext {
+                task_id: rb_id,
+                cancel: cancel.clone(),
+                span: span.clone(),
+            })
+            .await;
+            match res {
+                Ok(()) => tracing::info!(step = step_name, "task rollback done"),
+                Err(e) => {
+                    // Rollback failure never aborts the remaining rollback chain.
+                    tracing::warn!(step = step_name, err = %e, "task rollback failed");
+                }
+            }
+        }
+    }
+    let _ = completed_rollback_steps;
+
+    let ended = now_epoch_secs();
+    let write = store.update_task(&id, |r| {
+        r.status = status;
+        r.error_msg = if message.is_empty() { None } else { Some(message.clone()) };
+        r.ended_at = Some(ended);
+        if status == TaskStatus::Success {
+            r.current_step = last_step_name.map(|s| s.to_string());
+        }
+    });
+    if let Err(e) = write {
+        tracing::error!(task = %id, err = %e, "failed to write task terminal state");
+    }
+    tracing::info!(task = %id, status = status.as_str(), "task finished");
+    Ok(id)
+}
+
+fn now_epoch_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod executor_tests {
+    use super::*;
+    use crate::store::HistoryStore;
+    use std::sync::Mutex;
+
+    fn open_store() -> HistoryStore {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        HistoryStore::open(tmp.path()).unwrap()
+    }
+
+    fn ok_step(name: &'static str) -> SubTask {
+        SubTask::new(name, move |_| Box::pin(async { Ok(()) }))
+    }
+
+    #[tokio::test]
+    async fn test_run_task_happy_path_marks_success_and_steps() {
+        let s = Arc::new(open_store());
+        let reg = Arc::new(TaskRegistry::new());
+        let id = run_task(
+            s.clone(), reg.clone(), "rollout fusion-gateway", "rollout", "fusion-gateway",
+            vec![ok_step("drain"), ok_step("invoke_start")],
+        ).await.unwrap();
+        let row = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Success);
+        assert_eq!(row.current_step.as_deref(), Some("invoke_start"));
+        assert!(row.error_msg.is_none());
+        assert!(row.ended_at.is_some());
+        assert!(row.updated_at >= row.created_at);
+    }
+
+    #[tokio::test]
+    async fn test_run_task_failure_runs_rollbacks_lifo_and_marks_failed() {
+        let s = Arc::new(open_store());
+        let reg = Arc::new(TaskRegistry::new());
+        let calls: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let c1 = calls.clone();
+        let c2 = calls.clone();
+        let id = run_task(
+            s.clone(), reg.clone(), "rollout x", "rollout", "fusion-gateway",
+            vec![
+                SubTask::new("step_a", move |_| {
+                    let c = c1.clone();
+                    Box::pin(async move {
+                        c.lock().unwrap().push("a_action");
+                        Ok(())
+                    })
+                })
+                .with_rollback(move |_| {
+                    let c = c2.clone();
+                    Box::pin(async move {
+                        c.lock().unwrap().push("a_rollback");
+                        Ok(())
+                    })
+                }),
+                SubTask::new("step_b", |_| {
+                    Box::pin(async { Err(anyhow::anyhow!("boom")) })
+                }),
+                ok_step("step_c"),
+            ],
+        ).await.unwrap();
+        let row = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Failed);
+        assert!(row.error_msg.unwrap().contains("step_b"));
+        assert!(row.ended_at.is_some());
+        // step_c never ran (step_b failed first); LIFO: only a_rollback
+        assert_eq!(*calls.lock().unwrap(), vec!["a_action", "a_rollback"]);
+    }
+
+    #[tokio::test]
+    async fn test_run_task_failing_rollback_does_not_block_remaining_rollbacks() {
+        let s = Arc::new(open_store());
+        let reg = Arc::new(TaskRegistry::new());
+        let calls: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        // Plan contract: a step's rollback runs only if its action succeeded.
+        // Steps A and B succeed; C fails. LIFO rollbacks: B's rollback fails,
+        // A's rollback must still run.
+        let mk = |name: &'static str, c: Arc<Mutex<Vec<&'static str>>>, fail: bool| {
+            let ca = c.clone();
+            let cb = c.clone();
+            SubTask::new(name, move |_| {
+                let c = ca.clone();
+                Box::pin(async move {
+                    c.lock().unwrap().push(name);
+                    Ok(())
+                })
+            })
+            .with_rollback(move |_| {
+                let c = cb.clone();
+                Box::pin(async move {
+                    c.lock().unwrap().push(name);
+                    if fail {
+                        Err(anyhow::anyhow!("rollback blew up"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            })
+        };
+        let id = run_task(
+            s.clone(), reg.clone(), "backup x", "backup", "global",
+            vec![
+                mk("step_a", calls.clone(), false),
+                mk("step_b", calls.clone(), true),
+                SubTask::new("step_c", |_| {
+                    Box::pin(async { Err(anyhow::anyhow!("third fails")) })
+                }),
+            ],
+        ).await.unwrap();
+        assert_eq!(s.get_task(&id).unwrap().unwrap().status, TaskStatus::Failed);
+        // LIFO order; step_b's failing rollback did not block step_a's.
+        assert_eq!(*calls.lock().unwrap(), vec!["step_a", "step_b", "step_b", "step_a"]);
+    }
+
+    #[tokio::test]
+    async fn test_run_task_cancel_between_steps() {
+        let s = Arc::new(open_store());
+        let reg = Arc::new(TaskRegistry::new());
+        let ran: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let r1 = ran.clone();
+        // Pre-register a task whose first step fires cancel; second step must not run.
+        let cancel = CancellationToken::new();
+        let id = new_task_id();
+        reg.register(&id, cancel.clone());
+        let now = now_epoch_secs();
+        s.create_task(&OperationTaskRow {
+            id: id.clone(), name: "t".into(), operate: "rollout".into(),
+            resource: "svc".into(), status: TaskStatus::Executing,
+            current_step: None, error_msg: None, log_file: None, resource_id: None,
+            created_at: now, updated_at: now, ended_at: None,
+        }).unwrap();
+        let id2 = run_task_registered(
+            s.clone(), reg.clone(), &id, "t", "rollout", "svc",
+            vec![
+                SubTask::new("fires_cancel", move |ctx: TaskContext| {
+                    let r = r1.clone();
+                    Box::pin(async move {
+                        r.lock().unwrap().push("fires_cancel");
+                        ctx.cancel.cancel();
+                        Ok(())
+                    })
+                }),
+                {
+                    let r2 = ran.clone();
+                    SubTask::new("never_runs", move |_| {
+                        let r2 = r2.clone();
+                        Box::pin(async move {
+                            r2.lock().unwrap().push("never_runs");
+                            Ok(())
+                        })
+                    })
+                }
+            ],
+        ).await.unwrap();
+        assert_eq!(id2, id);
+        let row = s.get_task(&id).unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Canceled);
+        assert_eq!(*ran.lock().unwrap(), vec!["fires_cancel"]);
+    }
+
+    #[tokio::test]
+    async fn test_run_task_retry_then_succeed() {
+        let s = Arc::new(open_store());
+        let reg = Arc::new(TaskRegistry::new());
+        let attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let a1 = attempts.clone();
+        let id = run_task(
+            s.clone(), reg.clone(), "b", "backup", "global",
+            vec![
+                SubTask::new("flaky", move |_| {
+                    let a = a1.clone();
+                    Box::pin(async move {
+                        let n = a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if n == 0 {
+                            Err(anyhow::anyhow!("first attempt fails"))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                })
+                .with_retry(2),
+            ],
+        ).await.unwrap();
+        assert_eq!(s.get_task(&id).unwrap().unwrap().status, TaskStatus::Success);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+}
