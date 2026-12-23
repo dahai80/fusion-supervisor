@@ -1,11 +1,10 @@
-// issue #TODO: operation-task subsystem — every mutating supervisor operation
+// Operation-task subsystem — every mutating supervisor operation
 // (rollout, backup) becomes a DB-persisted task row with current-step progress,
 // per-resource mutual exclusion (the DB row is the lock), and boot-time
 // reconciliation of stuck states. Model adapted from 1Panel agent/app/task
 // (see insight/2026-12-23-1panel-architecture-analysis.md §2.1/§2.2).
 
 use anyhow::{Result, bail};
-use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,7 +65,7 @@ pub struct OperationTaskRow {
     pub ended_at: Option<i64>,
 }
 
-// issue #TODO: no uuid crate in this workspace (minimal-dep stance, cf. issue #137
+// No uuid crate in this workspace (minimal-dep stance, cf. issue #137
 // refusing chrono). Task ids are wall-clock nanos + a process-lifetime atomic
 // counter — unique within a daemon, monotonic, and collision-free for the
 // single-daemon-per-host model enforced by the flock in main.rs.
@@ -422,7 +421,6 @@ pub async fn run_task_registered(
         for (step_name, rollback) in completed_rollback_steps.drain(..).rev() {
             let Some(rb) = rollback else { continue };
             let rb_id = id.clone();
-            let rb_store = store.clone();
             let res = rb(TaskContext {
                 task_id: rb_id,
                 cancel: cancel.clone(),
@@ -461,6 +459,72 @@ fn now_epoch_secs() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+// Row-based per-resource exclusion: the DB row is the lock (1Panel
+// CheckResourceTaskIsExecuting model). Survives daemon restart by design —
+// no in-memory flag to lose.
+pub async fn begin_task_exclusive(
+    store: &Arc<crate::store::HistoryStore>,
+    operate: &str,
+    resource: &str,
+) -> Result<String> {
+    if let Some(existing) = store.find_executing_by_resource(resource)? {
+        bail!(
+            "TaskIsExecutingFor({}): task {} started step '{}'",
+            resource,
+            existing.id,
+            existing.current_step.unwrap_or_default()
+        );
+    }
+    let id = new_task_id();
+    let now = now_epoch_secs();
+    store.create_task(&OperationTaskRow {
+        id: id.clone(),
+        name: format!("{operate} {resource}"),
+        operate: operate.to_string(),
+        resource: resource.to_string(),
+        status: TaskStatus::Executing,
+        current_step: None,
+        error_msg: None,
+        log_file: None,
+        resource_id: None,
+        created_at: now,
+        updated_at: now,
+        ended_at: None,
+    })?;
+    Ok(id)
+}
+
+// Boot-time reconciliation: rows left in a non-terminal state by a daemon
+// crash/sleep get Failed with a fixed reason. Fresh rows (updated within the
+// staleness window) are left alone — a live daemon may legitimately be
+// mid-step. Returns the number of reconciled rows.
+const STALE_TASK_SECS: i64 = 3600;
+
+pub fn reconcile_stuck_tasks(store: &Arc<crate::store::HistoryStore>) -> Result<usize> {
+    let cutoff = now_epoch_secs() - STALE_TASK_SECS;
+    let mut stuck = Vec::new();
+    for row in store.list_tasks(1000)? {
+        if !row.status.is_terminal() && row.updated_at < cutoff {
+            stuck.push(row.id);
+        }
+    }
+    let n = stuck.len();
+    for id in stuck {
+        // CAS on status guards a concurrent terminal write racing us.
+        if let Err(e) = store.update_task(&id, |r| {
+            r.status = TaskStatus::Failed;
+            r.error_msg = Some("stale executing state reconciled on boot".to_string());
+            r.ended_at = Some(now_epoch_secs());
+        }) {
+            tracing::warn!(task = %id, err = %e, "stuck task reconcile skipped");
+        }
+    }
+    if n > 0 {
+        tracing::warn!(count = n, "reconciled stuck operation tasks on boot");
+    }
+    Ok(n)
 }
 
 #[cfg(test)]
@@ -648,5 +712,37 @@ mod executor_tests {
         ).await.unwrap();
         assert_eq!(s.get_task(&id).unwrap().unwrap().status, TaskStatus::Success);
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_begin_task_exclusive_rejects_concurrent() {
+        let s = Arc::new(open_store());
+        let reg = Arc::new(TaskRegistry::new());
+        // Occupy resource "svc-a" with a long-sleeping task.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let n1 = started.clone();
+        let holder = run_task(
+            s.clone(), reg.clone(), "hold a", "rollout", "svc-a",
+            vec![SubTask::new("sleep", move |_| {
+                let n = n1.clone();
+                Box::pin(async move {
+                    n.notify_one();
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    Ok(())
+                })
+            })],
+        );
+        let h = tokio::spawn(holder);
+        started.notified().await;
+        // Same resource is rejected while the row is Executing.
+        let err = begin_task_exclusive(&s, "rollout", "svc-a").await.unwrap_err();
+        assert!(err.to_string().contains("TaskIsExecutingFor(svc-a)"), "{err}");
+        // A different resource goes through and lands an Executing row.
+        let other = begin_task_exclusive(&s, "rollout", "svc-b").await.unwrap();
+        assert_eq!(
+            s.get_task(&other).unwrap().unwrap().status,
+            TaskStatus::Executing
+        );
+        h.abort();
     }
 }

@@ -1690,6 +1690,13 @@ impl SupervisorCore {
     pub async fn reconcile_on_boot(&mut self) -> usize {
         use runner::State as S;
         let mut adopted = 0usize;
+        // operation-task subsystem: rows left non-terminal by a daemon crash/sleep
+        // must not block future begin_task_exclusive calls on the same resource.
+        match crate::task::reconcile_stuck_tasks(&self.store) {
+            Ok(n) if n > 0 => tracing::warn!(stuck = n, "operation task reconciliation on boot"),
+            Ok(_) => {}
+            Err(e) => tracing::error!(err = %e, "operation task reconciliation failed"),
+        }
         // issue #111: resident-tier (T0/T1) services found dead during reconciliation → record an audit event.
         // These services are expected to run continuously; their cause of death inside a daemon absence window
         // (sleep/crash) is invisible to hindsight — not recording is exactly #111's "event table skips a line" hole.
