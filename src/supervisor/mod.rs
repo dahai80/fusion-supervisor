@@ -399,6 +399,9 @@ impl SupervisorCore {
         // issue #199: production lease manager with the real unified-memory sampler
         // (built before the struct literal — `cfg` is moved into Self below)
         let lease = {
+            // mut is consumed only by the macOS sampler wiring below; non-macOS
+            // targets compile this binding without any mutable use
+            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
             let mut lm = crate::lease::LeaseManager::new(cfg.lease.clone());
             if cfg.lease.enabled {
                 // sampler exists only on macOS (windows-check compiles without it);
