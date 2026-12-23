@@ -43,10 +43,47 @@ fusion-sv restart <svc>   # restart one native service (resets Failed state)
 fusion-sv logs <svc>      # tail last 50 lines (compose container logs OR native start.sh log)
 fusion-sv ping            # ping the daemon (alive check, prints pong)
 fusion-sv drain [svc]     # drain traffic from one service or all (zero-downtime prep) — issue #9
-fusion-sv rollout <svc>   # zero-downtime rollout: drain→stop→start→prewarm — issue #9
-fusion-sv backup          # one-shot backup: Postgres (pg_dumpall→gzip) + Qdrant snapshot → NAS — issue #10
+fusion-sv rollout <svc>   # zero-downtime rollout: drain→stop→start→prewarm — issue #9 (runs as a persisted operation task, returns a task id immediately)
+fusion-sv backup          # one-shot backup: Postgres (pg_dumpall→gzip) + Qdrant snapshot → NAS — issue #10 (tracked as an operation task)
+fusion-sv task list       # last 20 operation tasks (id, operate, resource, status, current step)
+fusion-sv task status <id>  # one operation task as JSON (status, current_step, error_msg)
+fusion-sv task cancel <id>  # request cooperative cancel of a running task
 fusion-sv shutdown        # gracefully shut down the daemon over the UDS socket — issue #20
 ```
+
+## Operation tasks
+
+Long-running mutating operations (rollout, backup) are persisted as **operation task rows** in the
+history database (`operation_task` table). The RPC call returns a `task_id` immediately and the work
+runs detached; `task status <id>` (or the `task.*` RPC methods) is the progress source. Each row
+carries `operate` (`rollout` | `backup`), `resource` (service name, or `global` for daemon-wide
+operations), `status` (`pending`/`executing`/`success`/`failed`/`canceled`), and a `current_step`
+progress marker (rollout: `drain` → `stop_and_verify` → `invoke_start` → `prewarm`; backup:
+`pg_dumpall` → `qdrant_snapshot` → `finalize`).
+
+**Per-resource exclusion.** At most one non-terminal task may exist per `resource` — the DB row is
+the lock (survives daemon restarts by design; no in-memory flag). A second `rollout` on the same
+service or a second backup while one is running is rejected with
+`TaskIsExecutingFor(<resource>)` (JSON-RPC error `-32000`, "task already executing").
+
+**Cancel.** `task cancel <id>` requests a cooperative cancel through the daemon's task registry.
+The executor honors the token between steps and mid-step (the in-flight step's await is raced
+against the token, landing the row as `canceled`); completed steps are rolled back in reverse (LIFO)
+order where the operation defines rollbacks. Cancel is **cooperative only** for backups: the dump
+runs on a blocking pool thread and finishes even when cancellation is requested mid-dump (the row
+still ends `canceled`).
+
+**Reconciliation on boot.** If the daemon crashes or sleeps mid-operation, rows can be left in a
+non-terminal state. At boot the supervisor reconciles any `pending`/`executing` row whose
+`updated_at` is older than 1 hour: the row is marked `failed` with the reason
+"stale executing state reconciled on boot". Fresh rows (updated within the last hour) are left
+untouched — a live daemon may legitimately be mid-step. Without this, a stale `executing` row would
+block future operations on the same resource forever.
+
+**Task IDs.** `task-<hex nanos>-<hex counter>` — wall-clock nanos plus a process-lifetime atomic
+counter. Unique within a daemon, monotonic; the single-daemon-per-host flock makes the daemon scope
+the de-facto global scope (no uuid dependency — minimal-dep stance, cf. issue #137).
+
 
 **Client read-timeout guidance for `up`/`down` (issue #195).** A fleet-wide `up` runs layers serially, services within a layer concurrently capped at `max_concurrent_start` (default 4), each service bounded by `start_timeout_sec` (default 30) plus the probe. Worst case is roughly `Σ over layers: ceil(layer_size / 4) × (start_timeout_sec + probe_timeout)` — several minutes for the full 50+ fleet, and `down` similarly. RPC clients (e.g. the fusion-cli `fusion up` facade) must NOT use short read timeouts: a 5s client timeout EAGAIN'd (`os error 35`) while the daemon was still serially starting services. Either use a generous timeout (≥ the formula above) or no read timeout — the UDS call returns only when the whole wave settles; per-service operations (`up <svc>`/`down <svc>`/`restart <svc>`) are single-service bounded and return quickly.
 
