@@ -1,5 +1,19 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
+
+// issue #TODO: unix seconds for operation_task updated_at — mirrors the
+// now_unix helper in supervisor/mod.rs (kept private there; no cross-module
+// visibility change for a one-liner).
+fn now_epoch() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+// issue #TODO: shared column list for operation_task SELECTs.
+const TASK_COLS: &str = "id, name, operate, resource, status, current_step, \
+                         error_msg, log_file, resource_id, created_at, updated_at, ended_at";
 
 // Connection is Send but !Sync (contains a RefCell). The tick loop (async) holds
 // &HistoryStore across .await, which requires &HistoryStore: Send → HistoryStore: Sync.
@@ -112,7 +126,26 @@ impl HistoryStore {
              );
              CREATE INDEX IF NOT EXISTS idx_health_svc ON health_check(service, ts);
              CREATE INDEX IF NOT EXISTS idx_event_svc ON event(service, ts);
-             CREATE INDEX IF NOT EXISTS idx_tripwire_ts ON tripwire_sample(ts);",
+             CREATE INDEX IF NOT EXISTS idx_tripwire_ts ON tripwire_sample(ts);
+             -- issue #TODO: operation tasks — one row per mutating operation
+             -- (rollout/backup). The (resource, status) index serves the
+             -- per-resource exclusion lookup: find_executing_by_resource.
+             CREATE TABLE IF NOT EXISTS operation_task (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 operate TEXT NOT NULL,
+                 resource TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 current_step TEXT,
+                 error_msg TEXT,
+                 log_file TEXT,
+                 resource_id TEXT,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 ended_at INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS idx_operation_task_resource_status
+                 ON operation_task(resource, status);",
         )?;
         // Migration: old DBs lack the plane column → ALTER ADD COLUMN (idempotent; SQLite
         // has no ADD COLUMN IF NOT EXISTS, so we swallow the duplicate-column error).
@@ -153,6 +186,162 @@ impl HistoryStore {
         );
         if let Err(e) = res {
             tracing::warn!(key, err = %e, "meta write failed");
+        }
+    }
+
+    // ---- issue #TODO: operation_task rows ---------------------------------
+    // Task-persistence layer for src/task.rs. All access takes the conn Mutex;
+    // write-modify cycles run inside one transaction so the CAS read and write
+    // are atomic against other daemon threads.
+
+    fn row_from_task(&self, row: &rusqlite::Row) -> rusqlite::Result<crate::task::OperationTaskRow> {
+        let status_str: String = row.get(4)?;
+        Ok(crate::task::OperationTaskRow {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            operate: row.get(2)?,
+            resource: row.get(3)?,
+            status: crate::task::TaskStatus::parse(&status_str)
+                .unwrap_or(crate::task::TaskStatus::Failed),
+            current_step: row.get(5)?,
+            error_msg: row.get(6)?,
+            log_file: row.get(7)?,
+            resource_id: row.get(8)?,
+            created_at: row.get(9)?,
+            updated_at: row.get(10)?,
+            ended_at: row.get(11)?,
+        })
+    }
+
+    pub fn create_task(&self, row: &crate::task::OperationTaskRow) -> Result<()> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO operation_task (id, name, operate, resource, status, current_step,
+                                             error_msg, log_file, resource_id, created_at,
+                                             updated_at, ended_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    row.id,
+                    row.name,
+                    row.operate,
+                    row.resource,
+                    row.status.as_str(),
+                    row.current_step,
+                    row.error_msg,
+                    row.log_file,
+                    row.resource_id,
+                    row.created_at,
+                    row.updated_at,
+                    row.ended_at,
+                ],
+            )
+            .with_context(|| format!("insert operation_task {}", row.id))?;
+        Ok(())
+    }
+
+    // CAS update: load inside a transaction, apply the closure, write back with
+    // AND status = ? against the loaded status. A concurrent terminal transition
+    // (e.g. cancel raced a progress write) makes the UPDATE affect 0 rows and
+    // the write is rejected with an error — callers treat that as lost race.
+    pub fn update_task(
+        &self,
+        id: &str,
+        f: impl FnOnce(&mut crate::task::OperationTaskRow),
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let mut row = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {TASK_COLS} FROM operation_task WHERE id = ?1"
+            ))?;
+            let mut rows = stmt.query(params![id])?;
+            match rows.next()? {
+                Some(r) => self.row_from_task(r)?,
+                None => bail!("operation task {id} not found"),
+            }
+        };
+        let loaded_status = row.status;
+        // issue #TODO: terminal states are immutable — a Success/Failed/Canceled
+        // row can never transition again (no post-mortem progress writes, no
+        // cancel-after-success). Callers check is_terminal before attempting.
+        if loaded_status.is_terminal() {
+            bail!(
+                "operation task {id} update rejected: terminal state {} is immutable",
+                loaded_status.as_str()
+            );
+        }
+        f(&mut row);
+        row.updated_at = now_epoch();
+        let n = tx.execute(
+            "UPDATE operation_task SET status = ?2, current_step = ?3, error_msg = ?4,
+                    log_file = ?5, resource_id = ?6, updated_at = ?7, ended_at = ?8
+             WHERE id = ?1 AND status = ?9",
+            params![
+                id,
+                row.status.as_str(),
+                row.current_step,
+                row.error_msg,
+                row.log_file,
+                row.resource_id,
+                row.updated_at,
+                row.ended_at,
+                loaded_status.as_str(),
+            ],
+        )?;
+        tx.commit()?;
+        if n == 0 {
+            bail!(
+                "operation task {id} update rejected: status moved off {} (lost race)",
+                loaded_status.as_str()
+            );
+        }
+        Ok(())
+    }
+
+    pub fn get_task(&self, id: &str) -> Result<Option<crate::task::OperationTaskRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_COLS} FROM operation_task WHERE id = ?1"
+        ))?;
+        let mut rows = stmt.query(params![id])?;
+        match rows.next()? {
+            Some(r) => Ok(Some(self.row_from_task(r)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_tasks(&self, limit: usize) -> Result<Vec<crate::task::OperationTaskRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_COLS} FROM operation_task ORDER BY created_at DESC, id DESC LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map(params![limit as i64], |r| self.row_from_task(r))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // Per-resource exclusion lookup: at most one Executing row per resource.
+    // If more than one ever exists (should be impossible via begin_task_exclusive),
+    // the newest wins — still a safe refusal basis.
+    pub fn find_executing_by_resource(
+        &self,
+        resource: &str,
+    ) -> Result<Option<crate::task::OperationTaskRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_COLS} FROM operation_task
+             WHERE resource = ?1 AND status = 'executing'
+             ORDER BY created_at DESC, id DESC LIMIT 1"
+        ))?;
+        let mut rows = stmt.query(params![resource])?;
+        match rows.next()? {
+            Some(r) => Ok(Some(self.row_from_task(r)?)),
+            None => Ok(None),
         }
     }
 
