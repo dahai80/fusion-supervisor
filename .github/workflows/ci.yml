@@ -45,8 +45,11 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
+  # clippy/build follow test to ubuntu — macOS jobs cancelled mid-run on the
+  # same quota pattern; both gates are platform-independent Rust checks. The
+  # macOS binary is still produced by release.yml on tag builds.
   clippy:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -56,7 +59,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
