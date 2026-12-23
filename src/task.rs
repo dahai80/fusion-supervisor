@@ -232,6 +232,14 @@ pub struct TaskContext {
 }
 
 pub type RollbackFn = Box<dyn Fn(TaskContext) -> BoxFuture<'static, Result<()>> + Send>;
+// Identity of a spawned task (kept together so spawn_guarded_task stays under
+// the clippy argument cap): name/operate/resource feed the row + executor logs.
+pub struct TaskSpec {
+    pub name: String,
+    pub operate: String,
+    pub resource: String,
+}
+
 type ActionFn = RollbackFn;
 
 // One step of an operation task. `action` runs with retry+timeout; `rollback`
@@ -463,6 +471,10 @@ pub async fn run_task_registered(
         };
 
         if canceled_mid_step {
+            // The interrupted step may have half-applied (e.g. rollout's drain
+            // step already took the service down) — its rollback must run too,
+            // or a mid-step cancel leaves the service in the broken state.
+            completed_rollback_steps.push((st.name, st.rollback));
             outcome = Some((TaskStatus::Canceled, "canceled during step".to_string()));
             break;
         }
@@ -525,6 +537,86 @@ fn now_epoch_secs() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+// Abandon a task row after an executor-level failure (store error, panic,
+// spawn cancellation): mark the row Failed best-effort and free the registry
+// token — a leaked `executing` row blocks the resource until the next boot
+// reconcile.
+pub fn abandon_task(
+    store: &Arc<crate::store::HistoryStore>,
+    registry: &Arc<TaskRegistry>,
+    id: &str,
+    reason: &str,
+) {
+    tracing::error!(task = %id, reason, "operation task executor aborted");
+    let _ = store.update_task(id, |r| {
+        r.status = TaskStatus::Failed;
+        r.error_msg = Some(format!("executor aborted: {reason}"));
+        r.ended_at = Some(now_epoch_secs());
+    });
+    registry.unregister(id);
+}
+
+// Spawn a detached task executor with panic isolation: a panic inside a
+// subtask (or any JoinError) must not leave the row `executing` + the registry
+// token leaked — the per-resource DB lock would block all future tasks for
+// that resource until daemon restart. `on_terminal` (best-effort) receives the
+// final status so callers can emit completion alerts.
+pub fn spawn_guarded_task(
+    store: Arc<crate::store::HistoryStore>,
+    registry: Arc<TaskRegistry>,
+    id: String,
+    spec: TaskSpec,
+    subtasks: Vec<SubTask>,
+    on_terminal: Option<tokio::sync::oneshot::Sender<TaskStatus>>,
+) {
+    tokio::spawn(async move {
+        let handle = tokio::spawn({
+            let store = store.clone();
+            let registry = registry.clone();
+            let id = id.clone();
+            async move {
+                run_task_registered(
+                    store,
+                    registry,
+                    &id,
+                    &spec.name,
+                    &spec.operate,
+                    &spec.resource,
+                    subtasks,
+                )
+                .await
+            }
+        });
+        match handle.await {
+            Ok(Ok(_)) => {
+                if let Some(tx) = on_terminal
+                    && let Ok(Some(row)) = store.get_task(&id)
+                {
+                    let _ = tx.send(row.status);
+                }
+            }
+            Ok(Err(e)) => {
+                // run_task_registered already abandoned the row on store failure.
+                tracing::error!(task = %id, err = %e, "operation task failed to run");
+                if let Some(tx) = on_terminal {
+                    let _ = tx.send(TaskStatus::Failed);
+                }
+            }
+            Err(join) => {
+                let reason = if join.is_panic() {
+                    "executor panicked"
+                } else {
+                    "executor cancelled"
+                };
+                abandon_task(&store, &registry, &id, reason);
+                if let Some(tx) = on_terminal {
+                    let _ = tx.send(TaskStatus::Failed);
+                }
+            }
+        }
+    });
 }
 
 // Row-based per-resource exclusion: the DB row is the lock (1Panel
@@ -630,6 +722,23 @@ mod executor_tests {
 
     fn ok_step(name: &'static str) -> SubTask {
         SubTask::new(name, move |_| Box::pin(async { Ok(()) }))
+    }
+
+    fn exec_row(id: &str, resource: &str) -> OperationTaskRow {
+        OperationTaskRow {
+            id: id.to_string(),
+            name: "rollout svc".to_string(),
+            operate: "rollout".to_string(),
+            resource: resource.to_string(),
+            status: TaskStatus::Executing,
+            current_step: None,
+            error_msg: None,
+            log_file: None,
+            resource_id: None,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+            ended_at: None,
+        }
     }
 
     #[tokio::test]
@@ -936,5 +1045,116 @@ mod executor_tests {
             TaskStatus::Executing
         );
         h.abort();
+    }
+
+    #[tokio::test]
+    async fn test_cancel_mid_step_runs_interrupted_step_rollback() {
+        // Cancel during a step (not between steps) must also run that step's
+        // rollback: rollout's drain step half-applies (service taken down), and
+        // without the interrupted step's rollback the service stays Stopped.
+        let store = Arc::new(open_store());
+        let registry = Arc::new(TaskRegistry::new());
+        let token = CancellationToken::new();
+        let s1_rolled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2_rolled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rb1 = s1_rolled.clone();
+        let rb2 = s2_rolled.clone();
+        let cancel_late = token.clone();
+        // Cancel while step 2 is parked on the cancel token itself.
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            cancel_late.cancel();
+        });
+        let subtasks = vec![
+            SubTask::new("s1", |_| Box::pin(async { Ok(()) })).with_rollback(move |_| {
+                let f = rb1.clone();
+                Box::pin(async move {
+                    f.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+            }),
+            SubTask::new("s2", move |_| {
+                Box::pin(async {
+                    // Long enough that the 100ms cancel fires mid-step while
+                    // the action is still pending.
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    Ok(())
+                })
+            })
+            .with_rollback(move |_| {
+                let f = rb2.clone();
+                Box::pin(async move {
+                    f.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+            }),
+        ];
+        let id = new_task_id();
+        store.create_task(&exec_row(&id, "svc-x")).unwrap();
+        registry.register(&id, token.clone());
+        run_task_registered(
+            store.clone(),
+            registry.clone(),
+            &id,
+            "n",
+            "rollout",
+            "svc-x",
+            subtasks,
+        )
+        .await
+        .unwrap();
+        let row = store.get_task(&id).unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Canceled);
+        assert!(
+            s1_rolled.load(std::sync::atomic::Ordering::SeqCst),
+            "completed step rollback must run"
+        );
+        assert!(
+            s2_rolled.load(std::sync::atomic::Ordering::SeqCst),
+            "interrupted step rollback must run on mid-step cancel"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_spawn_guarded_marks_row_failed_on_panic() {
+        // A panic inside a subtask must not leave the row Executing + the
+        // registry token leaked — the per-resource DB lock would block all
+        // future tasks for that resource until daemon restart.
+        let store = Arc::new(open_store());
+        let registry = Arc::new(TaskRegistry::new());
+        let id = new_task_id();
+        store.create_task(&exec_row(&id, "svc-y")).unwrap();
+        registry.register(&id, CancellationToken::new());
+        let subtasks = vec![SubTask::new("boom", |_| {
+            Box::pin(async { panic!("subtask exploded") })
+        })];
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<TaskStatus>();
+        spawn_guarded_task(
+            store.clone(),
+            registry.clone(),
+            id.clone(),
+            TaskSpec {
+                name: "n".to_string(),
+                operate: "rollout".to_string(),
+                resource: "svc-y".to_string(),
+            },
+            subtasks,
+            Some(tx),
+        );
+        let mut status = None;
+        for _ in 0..100 {
+            if let Ok(s) = rx.try_recv() {
+                status = Some(s);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(status, Some(TaskStatus::Failed));
+        let row = store.get_task(&id).unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Failed);
+        assert!(
+            registry.token_for(&id).is_none(),
+            "panic must not leak the registry token"
+        );
     }
 }

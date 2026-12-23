@@ -570,6 +570,21 @@ async fn dispatch_with_checker(
                             crate::supervisor::rollout_step_drain(&core, &svc, now_ts, grace).await
                         })
                     }
+                })
+                // Cancel/failure after drain begins must restore the service:
+                // drain already took it down (down-sticky Stopped would never
+                // auto-recover). One re-invoke of start; if the service is
+                // genuinely broken, normal crash machinery + alerts take over.
+                .with_rollback({
+                    let core = core_task.clone();
+                    let svc = svc_task.clone();
+                    move |_| {
+                        let core = core.clone();
+                        let svc = svc.clone();
+                        Box::pin(async move {
+                            crate::supervisor::rollout_step_invoke_start(&core, &svc, now_ts).await
+                        })
+                    }
                 }),
                 crate::task::SubTask::new("stop_and_verify", {
                     let core = core_task.clone();
@@ -615,24 +630,50 @@ async fn dispatch_with_checker(
             ];
             let registry_run = registry.clone();
             let task_id_run = task_id.clone();
-            tokio::spawn(async move {
-                if let Err(e) = crate::task::run_task_registered(
-                    {
-                        let c = core_task.lock().await;
-                        c.store.clone()
-                    },
-                    registry_run,
-                    &task_id_run,
-                    &format!("rollout {svc_task}"),
-                    "rollout",
-                    &svc_task,
-                    subtasks,
-                )
-                .await
-                {
-                    tracing::error!(task = %task_id_run, err = %e, "rollout task failed to run");
-                }
-            });
+            let store_run = { core_task.lock().await.store.clone() };
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<crate::task::TaskStatus>();
+            // Panic isolation: a subtask panic must not leave the row `executing`
+            // + the resource token leaked (blocks all future rollouts of the
+            // service until daemon restart) — spawn_guarded_task abandons the
+            // row on JoinError.
+            crate::task::spawn_guarded_task(
+                store_run,
+                registry_run,
+                task_id_run,
+                crate::task::TaskSpec {
+                    name: format!("rollout {svc_task}"),
+                    operate: "rollout".to_string(),
+                    resource: svc_task.clone(),
+                },
+                subtasks,
+                Some(done_tx),
+            );
+            // Audit trail for operator-initiated cancels: the drain-step rollback
+            // restores the service; this alert records that the rollout ended
+            // Canceled (failed rollouts already carry RolloutPrewarmFailed etc).
+            {
+                let core_alert = core.clone();
+                let svc_alert = svc.clone();
+                tokio::spawn(async move {
+                    if matches!(done_rx.await, Ok(crate::task::TaskStatus::Canceled)) {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let mut c = core_alert.lock().await;
+                        let _ = c
+                            .alerter
+                            .alert(crate::alert::Alert {
+                                service: svc_alert,
+                                kind: crate::alert::AlertKind::RolloutCanceled,
+                                detail: "rollout canceled; drain-step rollback re-invoked start"
+                                    .to_string(),
+                                ts: now,
+                            })
+                            .await;
+                    }
+                });
+            }
             tracing::info!(svc = %svc, task = %task_id, "rollout accepted as operation task");
             make_result(json!({"ok": true, "task_id": task_id}), req.id)
         }

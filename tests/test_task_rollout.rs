@@ -216,3 +216,110 @@ async fn test_task_rollout_rejects_concurrent_same_service() {
     server.abort();
     let _ = std::fs::remove_file(&sock);
 }
+
+#[tokio::test]
+async fn test_task_rollout_cancel_runs_drain_rollback_and_alerts() {
+    // Always-Unhealthy probes keep prewarm looping until the operator cancels.
+    // Cancel mid-prewarm must: mark the row Canceled, run the drain-step
+    // rollback (start re-invoked — down-sticky Stopped must not persist), and
+    // record the RolloutCanceled alert event.
+    let starts: Arc<std::sync::atomic::AtomicUsize> =
+        Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sc = starts.clone();
+    let core = SupervisorCore::new_with_fns(
+        vec![def("fusion-rag", 11436)],
+        cfg(30),
+        move |_: &fusion_supervisor::probe::ProbeSpec| ProbeResult::Unhealthy {
+            reason: UnhealthyReason::ConnectionRefused,
+        },
+        move |_, verb, _| {
+            // invoke_start on this service maps to a single "restart" verb call;
+            // stop_and_verify may issue "stop" verbs — count starts only.
+            if verb == "restart" {
+                sc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(())
+        },
+    );
+    let (core_arc, sock, server) = serve(core).await;
+    core_arc.lock().await.runners[0].state = fusion_supervisor::supervisor::runner::State::Healthy;
+    let mut client = RpcClient::connect(&sock).await.unwrap();
+    let resp = rpc_call(&mut client, "rollout", json!({"service": "fusion-rag"}), 1).await;
+    let task_id = resp
+        .result
+        .as_ref()
+        .and_then(|r| r.get("task_id"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .expect("rollout response must carry task_id");
+
+    // Wait until the executor reached prewarm (registered + mid-flight).
+    let mut in_prewarm = false;
+    for _ in 0..200 {
+        let step = core_arc
+            .lock()
+            .await
+            .store
+            .get_task(&task_id)
+            .unwrap()
+            .unwrap()
+            .current_step;
+        if step.as_deref() == Some("prewarm") {
+            in_prewarm = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(in_prewarm, "task must reach prewarm before cancel");
+
+    let cancel = rpc_call(&mut client, "task.cancel", json!({"task_id": task_id}), 2).await;
+    assert!(
+        cancel.error.is_none(),
+        "cancel must be accepted: {:?}",
+        cancel.error
+    );
+
+    // Poll to terminal.
+    let mut row = None;
+    for _ in 0..100 {
+        let r = core_arc
+            .lock()
+            .await
+            .store
+            .get_task(&task_id)
+            .unwrap()
+            .unwrap();
+        if r.status.is_terminal() {
+            row = Some(r);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let row = row.expect("task must reach terminal state after cancel");
+    assert_eq!(
+        row.status,
+        TaskStatus::Canceled,
+        "canceled rollout row must end Canceled, got {} ({})",
+        row.status.as_str(),
+        row.error_msg.unwrap_or_default()
+    );
+
+    // Rollback ran: invoke_start (1) + drain rollback re-invoke (2+).
+    let n = starts.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        n >= 2,
+        "drain rollback must re-invoke start after cancel, saw {n} starts"
+    );
+
+    // RolloutCanceled alert landed in the event table.
+    let events = core_arc.lock().await.store.recent_events_all(50).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "RolloutCanceled" && e.service == "fusion-rag"),
+        "RolloutCanceled event must be recorded, events: {:?}",
+        events.iter().map(|e| &e.kind).collect::<Vec<_>>()
+    );
+    server.abort();
+    let _ = std::fs::remove_file(&sock);
+}

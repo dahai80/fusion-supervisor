@@ -24,6 +24,9 @@ pub enum AlertKind {
     ServiceDrained,
     // issue #9: rollout prewarm failed (did not reach Healthy within timeout after start)
     RolloutPrewarmFailed,
+    // Operation-task subsystem: rollout task canceled mid-flight; the drain-step
+    // rollback re-invokes start and this alert leaves the audit trail.
+    RolloutCanceled,
     // issue #10: backup failed (target unset/unwritable/docker exec failure)
     BackupFailed,
     // issue #47: config-fatal exit (exit 78, EX_CONFIG) — restart cannot help, needs manual config fix
@@ -69,6 +72,7 @@ impl AlertKind {
             AlertKind::ContainerCrashLoop => "ContainerCrashLoop",
             AlertKind::ServiceDrained => "ServiceDrained",
             AlertKind::RolloutPrewarmFailed => "RolloutPrewarmFailed",
+            AlertKind::RolloutCanceled => "RolloutCanceled",
             AlertKind::BackupFailed => "BackupFailed",
             AlertKind::ServiceConfigFatal => "ServiceConfigFatal",
             AlertKind::FastFailLoop => "FastFailLoop",

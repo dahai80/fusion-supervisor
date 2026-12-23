@@ -92,7 +92,7 @@ export type MutationMethod =
 export async function mutate(
     method: MutationMethod,
     service?: string,
-): Promise<void> {
+): Promise<Record<string, unknown>> {
     const resp = await fetch(`${API_BASE}/api/v1/${method}`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...authHeaders() },
@@ -106,6 +106,33 @@ export async function mutate(
             body?.error?.message ?? `${method} failed: ${resp.status}`,
         );
     }
+    // Rollout-as-task: body carries task_id; callers poll fetchTaskStatus to terminal.
+    return (body as Record<string, unknown>) ?? {};
+}
+
+// Operation-task row (subset the Services page polls during rollout).
+export interface TaskRow {
+    id: string;
+    status: string;
+    current_step: string | null;
+    error_msg: string | null;
+}
+
+export async function fetchTaskStatus(taskId: string): Promise<TaskRow> {
+    const resp = await fetch(`${API_BASE}/api/v1/task/status`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify({ task_id: taskId }),
+    });
+    const body = (await resp.json().catch(() => null)) as {
+        error?: { message?: string };
+    } | null;
+    if (!resp.ok || body?.error) {
+        throw new Error(
+            body?.error?.message ?? `task status failed: ${resp.status}`,
+        );
+    }
+    return body as unknown as TaskRow;
 }
 
 // issue #99: boot tiering surface (GET /api/v1/boot is read-only, no token).
