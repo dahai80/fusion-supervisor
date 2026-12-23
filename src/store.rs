@@ -145,7 +145,12 @@ impl HistoryStore {
                  ended_at INTEGER
              );
              CREATE INDEX IF NOT EXISTS idx_operation_task_resource_status
-                 ON operation_task(resource, status);",
+                 ON operation_task(resource, status);
+             -- Review finding 3: per-resource exclusion must be atomic at the DB
+             -- level. The row is the lock; this partial unique index makes a
+             -- concurrent check+insert race impossible, not just unlikely.
+             CREATE UNIQUE INDEX IF NOT EXISTS uq_operation_task_resource_executing
+                 ON operation_task(resource) WHERE status = 'executing';",
         )?;
         // Migration: old DBs lack the plane column → ALTER ADD COLUMN (idempotent; SQLite
         // has no ADD COLUMN IF NOT EXISTS, so we swallow the duplicate-column error).
@@ -238,6 +243,56 @@ impl HistoryStore {
                 ],
             )
             .with_context(|| format!("insert operation_task {}", row.id))?;
+        Ok(())
+    }
+
+    // Atomic per-resource exclusion (review finding 3): the executing check and
+    // the insert run inside ONE transaction, backed by the partial unique index.
+    // Two concurrent callers can no longer both pass the check and double-insert.
+    pub fn create_task_exclusive(&self, row: &crate::task::OperationTaskRow) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let existing: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT id, current_step FROM operation_task
+                 WHERE resource = ?1 AND status = 'executing' LIMIT 1",
+                params![row.resource],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })?;
+        if let Some((id, step)) = existing {
+            bail!(
+                "TaskIsExecutingFor({}): task {} started step '{}'",
+                row.resource,
+                id,
+                step.unwrap_or_default()
+            );
+        }
+        tx.execute(
+            "INSERT INTO operation_task (id, name, operate, resource, status, current_step,
+                                         error_msg, log_file, resource_id, created_at,
+                                         updated_at, ended_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                row.id,
+                row.name,
+                row.operate,
+                row.resource,
+                row.status.as_str(),
+                row.current_step,
+                row.error_msg,
+                row.log_file,
+                row.resource_id,
+                row.created_at,
+                row.updated_at,
+                row.ended_at,
+            ],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 

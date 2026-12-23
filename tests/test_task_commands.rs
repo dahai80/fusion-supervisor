@@ -3,7 +3,7 @@ use fusion_supervisor::manifest::{Layer, ServiceDef};
 use fusion_supervisor::rpc::client::RpcClient;
 use fusion_supervisor::rpc::schema::{RpcRequest, RpcResponse};
 use fusion_supervisor::supervisor::SupervisorCore;
-use fusion_supervisor::task::{SubTask, TaskRegistry};
+use fusion_supervisor::task::SubTask;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -104,7 +104,7 @@ async fn test_task_list_and_status_roundtrip() {
     let c = core();
     // Spawn a real (slow) task through the daemon's own registry + store.
     let (task_id, reg) = {
-        let mut guard = c.lock().await;
+        let guard = c.lock().await;
         let id = fusion_supervisor::task::begin_task_exclusive(&guard.store, "rollout", "fusion-rag")
             .await
             .unwrap();
@@ -181,7 +181,7 @@ async fn test_task_list_and_status_roundtrip() {
 async fn test_task_cancel_marks_canceled() {
     let c = core();
     let (task_id, reg) = {
-        let mut guard = c.lock().await;
+        let guard = c.lock().await;
         let id = fusion_supervisor::task::begin_task_exclusive(&guard.store, "rollout", "fusion-rag")
             .await
             .unwrap();
@@ -238,7 +238,7 @@ async fn test_task_cancel_marks_canceled() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn test_backup_creates_task_row() {
-    let tmp = tempfile::TempDir::new().unwrap();
+    let _tmp = tempfile::TempDir::new().unwrap();
     let target = tempfile::TempDir::new().unwrap();
     let _e = EnvGuard::set("FUSION_BACKUP_TARGET", target.path().to_str().unwrap());
     let _d = EnvGuard::set("FUSION_BACKUP_DATE", "20261223");

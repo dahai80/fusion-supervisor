@@ -415,10 +415,10 @@ impl BackupRunner {
         // Operation-task subsystem: when the run is tracked as an operation task row,
         // each phase boundary updates current_step (coarse progress for `task status`).
         let step = |name: &str| {
-            if let Some(id) = task_id {
-                if let Err(e) = store.update_task(id, |r| r.current_step = Some(name.to_string())) {
-                    tracing::warn!(task = id, step = name, err = %e, "backup step write failed (non-fatal)");
-                }
+            if let Some(id) = task_id
+                && let Err(e) = store.update_task(id, |r| r.current_step = Some(name.to_string()))
+            {
+                tracing::warn!(task = id, step = name, err = %e, "backup step write failed (non-fatal)");
             }
         };
         let target = match &self.target {

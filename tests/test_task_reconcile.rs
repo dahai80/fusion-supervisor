@@ -46,7 +46,10 @@ fn test_task_reconcile_marks_stale_executing_failed() {
 }
 
 #[test]
-fn test_task_reconcile_leaves_fresh_rows() {
+fn test_task_reconcile_fails_all_non_terminal_rows() {
+    // Review finding 1: reconcile runs only at boot, where the task registry is
+    // empty — every non-terminal row is provably orphaned, regardless of age. A
+    // crash-restart within 1h must not leave a lock-blocking `executing` row.
     let (_tmp, store) = open_store();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -58,14 +61,17 @@ fn test_task_reconcile_leaves_fresh_rows() {
     store
         .create_task(&executing_row("fresh-2", "fusion-mlx", now - 3599))
         .unwrap();
+    store
+        .create_task(&executing_row("stale-1", "fusion-rag", now - 7200))
+        .unwrap();
     let n = fusion_supervisor::task::reconcile_stuck_tasks(&store).unwrap();
-    assert_eq!(n, 0);
-    assert_eq!(
-        store.get_task("fresh-1").unwrap().unwrap().status,
-        TaskStatus::Executing
-    );
-    assert_eq!(
-        store.get_task("fresh-2").unwrap().unwrap().status,
-        TaskStatus::Executing
-    );
+    assert_eq!(n, 3);
+    for id in ["fresh-1", "fresh-2", "stale-1"] {
+        let row = store.get_task(id).unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Failed, "{id}");
+        assert_eq!(
+            row.error_msg.as_deref(),
+            Some("stale executing state reconciled on boot")
+        );
+    }
 }

@@ -541,7 +541,7 @@ async fn dispatch_with_checker(
             // Operation-task subsystem: rollout runs as a persisted task. The RPC returns
             // the task_id immediately (task runs detached); `task status` is the progress source.
             let (task_id, grace, prewarm_timeout, registry) = {
-                let mut c = core.lock().await;
+                let c = core.lock().await;
                 // Validate before creating the task row — an unknown service must not
                 // leave a doomed Executing row behind.
                 if !c.runners.iter().any(|r| r.def.name == svc) {

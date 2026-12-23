@@ -2152,7 +2152,7 @@ impl SupervisorCore {
     // callers get a task id before the detached dump starts.
     pub fn spawn_backup_with(
         &mut self,
-        mut runner: crate::backup::BackupRunner,
+        runner: crate::backup::BackupRunner,
         now_ts: u64,
     ) -> Result<String> {
         let task_id = crate::task::begin_task_exclusive_sync(&self.store, "backup", "global")?;
@@ -2735,6 +2735,9 @@ async fn record_job_outcome(
 // issue #113: backup runs detached — under the core lock only the runner is constructed (cheap),
 // then the run is handed to tokio::spawn; BackupFailed is not deduped → an independent Alerter keeps state safe.
 // The store Arc is shared (HistoryStore: Sync); event persistence goes through the same sink.
+// Free fn so tests can drive it without a full SupervisorCore; the arg count is
+// the task-executor wiring (runner + store + registry + id + cancel + alerts).
+#[allow(clippy::too_many_arguments)]
 fn spawn_backup_task(
     mut runner: crate::backup::BackupRunner,
     store: Arc<HistoryStore>,

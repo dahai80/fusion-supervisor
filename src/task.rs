@@ -206,7 +206,8 @@ pub struct TaskContext {
     pub span: tracing::Span,
 }
 
-type ActionFn = Box<dyn Fn(TaskContext) -> BoxFuture<'static, Result<()>> + Send>;
+pub type RollbackFn = Box<dyn Fn(TaskContext) -> BoxFuture<'static, Result<()>> + Send>;
+type ActionFn = RollbackFn;
 
 // One step of an operation task. `action` runs with retry+timeout; `rollback`
 // runs only if `action` ever completed successfully, in reverse order, when a
@@ -216,7 +217,7 @@ pub struct SubTask {
     pub retry: u32,
     pub timeout: Duration,
     pub action: ActionFn,
-    pub rollback: Option<Box<dyn Fn(TaskContext) -> BoxFuture<'static, Result<()>> + Send>>,
+    pub rollback: Option<RollbackFn>,
 }
 
 impl Default for SubTask {
@@ -376,6 +377,19 @@ pub async fn run_task_registered(
     let mut last_step_name: Option<&'static str> = None;
     let mut outcome: Option<(TaskStatus, String)> = None; // (status, message)
 
+    // Abandon path: any store failure after the loop starts must leave the row
+    // Failed (best effort) and the registry token freed — a leaked `executing`
+    // row blocks the resource until the next boot reconcile (review finding 2).
+    let abandon = |store: &Arc<crate::store::HistoryStore>, id: &str, e: &anyhow::Error| {
+        tracing::error!(task = %id, err = %e, "operation task executor aborted");
+        let _ = store.update_task(id, |r| {
+            r.status = TaskStatus::Failed;
+            r.error_msg = Some(format!("executor aborted: {e}"));
+            r.ended_at = Some(now_epoch_secs());
+        });
+        registry.unregister(id);
+    };
+
     for st in subtasks {
         if cancel.is_cancelled() {
             outcome = Some((TaskStatus::Canceled, "canceled between steps".to_string()));
@@ -383,7 +397,10 @@ pub async fn run_task_registered(
         }
         let _enter = span.enter();
         tracing::info!(step = st.name, "task step start");
-        store.update_task(&id, |r| r.current_step = Some(st.name.to_string()))?;
+        if let Err(e) = store.update_task(&id, |r| r.current_step = Some(st.name.to_string())) {
+            abandon(&store, &id, &e);
+            bail!("executor aborted: task {id} step {}: {e}", st.name);
+        }
 
         let mut attempt: u32 = 0;
         let mut canceled_mid_step = false;
@@ -433,8 +450,6 @@ pub async fn run_task_registered(
         completed_rollback_steps.push((st.name, st.rollback));
     }
 
-    registry.unregister(&id);
-
     // Cancellation between steps still rolls back what completed.
     let (status, message) = outcome.unwrap_or((TaskStatus::Success, String::new()));
     if status != TaskStatus::Success {
@@ -468,7 +483,9 @@ pub async fn run_task_registered(
         }
     });
     if let Err(e) = write {
-        tracing::error!(task = %id, err = %e, "failed to write task terminal state");
+        abandon(&store, &id, &e);
+    } else {
+        registry.unregister(&id);
     }
     tracing::info!(task = %id, status = status.as_str(), "task finished");
     Ok(id)
@@ -489,17 +506,12 @@ pub async fn begin_task_exclusive(
     operate: &str,
     resource: &str,
 ) -> Result<String> {
-    if let Some(existing) = store.find_executing_by_resource(resource)? {
-        bail!(
-            "TaskIsExecutingFor({}): task {} started step '{}'",
-            resource,
-            existing.id,
-            existing.current_step.unwrap_or_default()
-        );
-    }
     let id = new_task_id();
     let now = now_epoch_secs();
-    store.create_task(&OperationTaskRow {
+    // Atomic check+insert (review finding 3): store.create_task_exclusive runs
+    // the executing lookup and the insert in one transaction behind the partial
+    // unique index, so concurrent callers cannot both acquire the resource lock.
+    store.create_task_exclusive(&OperationTaskRow {
         id: id.clone(),
         name: format!("{operate} {resource}"),
         operate: operate.to_string(),
@@ -524,17 +536,12 @@ pub fn begin_task_exclusive_sync(
     operate: &str,
     resource: &str,
 ) -> Result<String> {
-    if let Some(existing) = store.find_executing_by_resource(resource)? {
-        bail!(
-            "TaskIsExecutingFor({}): task {} started step '{}'",
-            resource,
-            existing.id,
-            existing.current_step.unwrap_or_default()
-        );
-    }
     let id = new_task_id();
     let now = now_epoch_secs();
-    store.create_task(&OperationTaskRow {
+    // Atomic check+insert (review finding 3): store.create_task_exclusive runs
+    // the executing lookup and the insert in one transaction behind the partial
+    // unique index, so concurrent callers cannot both acquire the resource lock.
+    store.create_task_exclusive(&OperationTaskRow {
         id: id.clone(),
         name: format!("{operate} {resource}"),
         operate: operate.to_string(),
@@ -552,16 +559,15 @@ pub fn begin_task_exclusive_sync(
 }
 
 // Boot-time reconciliation: rows left in a non-terminal state by a daemon
-// crash/sleep get Failed with a fixed reason. Fresh rows (updated within the
-// staleness window) are left alone — a live daemon may legitimately be
-// mid-step. Returns the number of reconciled rows.
-const STALE_TASK_SECS: i64 = 3600;
-
+// crash/sleep get Failed with a fixed reason. This runs only at boot, where the
+// task registry is empty — every non-terminal row is provably orphaned (a live
+// daemon may legitimately be mid-step, but that daemon is not us). No age
+// window: a crash-restart within an hour must not leave a lock-blocking
+// `executing` row behind. Returns the number of reconciled rows.
 pub fn reconcile_stuck_tasks(store: &Arc<crate::store::HistoryStore>) -> Result<usize> {
-    let cutoff = now_epoch_secs() - STALE_TASK_SECS;
     let mut stuck = Vec::new();
     for row in store.list_tasks(1000)? {
-        if !row.status.is_terminal() && row.updated_at < cutoff {
+        if !row.status.is_terminal() {
             stuck.push(row.id);
         }
     }
@@ -767,6 +773,45 @@ mod executor_tests {
         ).await.unwrap();
         assert_eq!(s.get_task(&id).unwrap().unwrap().status, TaskStatus::Success);
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_executor_store_error_unregisters_token() {
+        // Review finding 2: a store write failure inside the executor loop must
+        // not leave the row abandoned in `executing` nor leak the registry token.
+        let s = Arc::new(open_store());
+        let reg = Arc::new(TaskRegistry::new());
+        // No row pre-created: the first current_step write fails.
+        let id = new_task_id();
+        reg.register(&id, CancellationToken::new());
+        let res = run_task_registered(
+            s.clone(), reg.clone(), &id, "t", "rollout", "svc",
+            vec![SubTask::new("step", |_| Box::pin(async { Ok(()) }))],
+        )
+        .await;
+        assert!(res.is_err(), "executor must report the store failure");
+        assert!(
+            reg.token_for(&id).is_none(),
+            "registry token must be unregistered after a store failure"
+        );
+    }
+
+    #[test]
+    fn test_operation_task_partial_unique_index_exists() {
+        // Review finding 3: the exclusion lock must be atomic at the DB level —
+        // a partial unique index makes check+insert race-proof for any caller.
+        let s = open_store();
+        let n: i64 = s
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='uq_operation_task_resource_executing'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "partial unique index on (resource) where executing must exist");
     }
 
     #[tokio::test]
