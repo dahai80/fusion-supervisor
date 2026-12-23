@@ -22,6 +22,10 @@ for the current version.
 
 ## Unreleased
 
+### Changed
+- #232: run the redundant Cargo check CI job on Ubuntu while retaining macOS
+  test, clippy, and release build coverage.
+
 ## v0.1.107
 
 ### Added
