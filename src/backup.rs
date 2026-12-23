@@ -396,8 +396,9 @@ impl BackupRunner {
     }
 
     // issue #115: inject fake dump_fn (builder, test-only) — fake gzips fixed bytes directly into the file.
-    #[cfg(test)]
-    fn with_dump_fn(mut self, dump: DumpFn) -> Self {
+    // pub since the operation-task subsystem: integration tests (test_task_commands) build
+    // a succeeding runner through the same injection the inline tests use.
+    pub fn with_dump_fn(mut self, dump: DumpFn) -> Self {
         self.dump_fn = dump;
         self
     }
@@ -409,7 +410,17 @@ impl BackupRunner {
         now_ts: u64,
         store: &HistoryStore,
         alerter: &mut Alerter,
+        task_id: Option<&str>,
     ) -> Result<()> {
+        // Operation-task subsystem: when the run is tracked as an operation task row,
+        // each phase boundary updates current_step (coarse progress for `task status`).
+        let step = |name: &str| {
+            if let Some(id) = task_id {
+                if let Err(e) = store.update_task(id, |r| r.current_step = Some(name.to_string())) {
+                    tracing::warn!(task = id, step = name, err = %e, "backup step write failed (non-fatal)");
+                }
+            }
+        };
         let target = match &self.target {
             Some(t) => t.clone(),
             None => {
@@ -435,6 +446,7 @@ impl BackupRunner {
             "compose"
         };
         // 1. Postgres: pg_dumpall → gzip → (optional) at-rest encryption
+        step("pg_dumpall");
         // #117: write .sql.gz.tmp first, atomic rename on success — daemon killed mid-dump (SIGTERM/
         // SIGKILL) leaves only a tmp fragment, the final name always corresponds to a complete gzip (old impl
         // wrote the final name directly; 2026-11-09 daemon died mid-dump leaving a 157MB footer-less fake backup).
@@ -519,6 +531,7 @@ impl BackupRunner {
         )
         .await;
         pg_res.context("postgres pg_dumpall failed")?;
+        step("qdrant_snapshot");
         // 2. Qdrant: storage dir snapshot (copy storage dir → target/fusion-qdrant-{date}/)
         let qd_dir = target.join(format!("fusion-qdrant-{date}"));
         // issue #77: native-plane qdrant absence is not an error (INFO event skip), compose plane stays fail-closed
@@ -555,6 +568,7 @@ impl BackupRunner {
                 tracing::info!(file = %tar_enc.display(), "qdrant snapshot encrypted");
             }
         }
+        step("finalize");
         // 3. Retention pruning
         if let Err(e) = self.prune_old(&target) {
             tracing::warn!(err = %e, "backup retention prune failed (non-fatal)");
@@ -1171,7 +1185,7 @@ mod tests {
             7,
         )
         .with_dump_fn(fake_dump(b"-- pg dump content --"));
-        runner.run(1000, &store, &mut alerter).await.unwrap();
+        runner.run(1000, &store, &mut alerter, None).await.unwrap();
         // pg file exists and is non-empty
         let pg_file = target.join("fusion-pg-20260903.sql.gz");
         assert!(
@@ -1203,7 +1217,7 @@ mod tests {
         let mut runner =
             BackupRunner::new_with_exec(fake_exec(Vec::new()), Some(target.clone()), 7)
                 .with_dump_fn(dump_fn);
-        let res = runner.run(1000, &store, &mut alerter).await;
+        let res = runner.run(1000, &store, &mut alerter, None).await;
         assert!(res.is_err(), "dump failure should bail");
         assert!(
             !target.join("fusion-pg-20260903.sql.gz").exists(),
@@ -1232,7 +1246,7 @@ mod tests {
             None, // no target
             7,
         );
-        let res = runner.run(1000, &store, &mut alerter).await;
+        let res = runner.run(1000, &store, &mut alerter, None).await;
         assert!(res.is_err(), "no target should fail-closed refuse");
         let msg = res.unwrap_err().to_string();
         assert!(
@@ -1264,7 +1278,7 @@ mod tests {
         let mut runner =
             BackupRunner::new_with_exec(fake_exec(b"dump".to_vec()), Some(target.clone()), 7)
                 .with_dump_fn(fake_dump(b"dump"));
-        runner.run(1000, &store, &mut alerter).await.unwrap();
+        runner.run(1000, &store, &mut alerter, None).await.unwrap();
         // 8 old + 1 new = 9, retention 7 → the 2 oldest should be deleted
         let pg_files: Vec<_> = std::fs::read_dir(&target)
             .unwrap()
@@ -1301,7 +1315,7 @@ mod tests {
             Arc::new(|_bin: &str, _args: &[&str]| bail!("docker not installed"));
         let mut runner = BackupRunner::new_native_with_exec(native, Some(target.clone()), 7)
             .with_dump_fn(fake_dump(b"-- native pg dump --"));
-        runner.run(1000, &store, &mut alerter).await.unwrap();
+        runner.run(1000, &store, &mut alerter, None).await.unwrap();
         let pg_file = target.join("fusion-pg-20260930.sql.gz");
         assert!(
             pg_file.exists(),
@@ -1342,7 +1356,7 @@ mod tests {
             Arc::new(|_bin: &str, _args: &[&str]| bail!("pg_dumpall: command not found"));
         let mut runner = BackupRunner::new_native_with_exec(native, Some(target.clone()), 7)
             .with_dump_fn(fake_dump_err("spawn pg_dumpall: No such file or directory"));
-        let res = runner.run(1000, &store, &mut alerter).await;
+        let res = runner.run(1000, &store, &mut alerter, None).await;
         assert!(res.is_err(), "missing pg_dumpall should fail-closed refuse");
         let msg = res.unwrap_err().to_string();
         assert!(
@@ -1377,7 +1391,7 @@ mod tests {
         });
         let mut runner = BackupRunner::new_native_with_exec(native, Some(target.clone()), 7)
             .with_dump_fn(fake_dump(b"dump"));
-        runner.run(1000, &store, &mut alerter).await.unwrap();
+        runner.run(1000, &store, &mut alerter, None).await.unwrap();
         let tar = target.join("fusion-qdrant-20260930/storage.tar");
         assert!(
             tar.exists(),
@@ -1570,7 +1584,7 @@ mod tests {
         });
         let mut runner = BackupRunner::new_native_with_exec(native, Some(target.clone()), 7)
             .with_dump_fn(fake_dump(b"dump"));
-        runner.run(1000, &store, &mut alerter).await.unwrap();
+        runner.run(1000, &store, &mut alerter, None).await.unwrap();
         assert!(alerter.alerts_emitted() >= 1, "wedge should emit an alert");
         let evs = store.recent_events("postgres", 5).unwrap();
         assert!(
@@ -1597,7 +1611,7 @@ mod tests {
             Arc::new(|_bin: &str, _args: &[&str]| bail!("psql: command not found"));
         let mut runner = BackupRunner::new_native_with_exec(native, Some(target.clone()), 7)
             .with_dump_fn(fake_dump(b"dump"));
-        runner.run(1000, &store, &mut alerter).await.unwrap();
+        runner.run(1000, &store, &mut alerter, None).await.unwrap();
         assert_eq!(
             alerter.alerts_emitted(),
             0,
@@ -1625,7 +1639,7 @@ mod tests {
         });
         let mut runner = BackupRunner::new_native_with_exec(native, Some(target.clone()), 7)
             .with_dump_fn(fake_dump(b"dump"));
-        runner.run(1000, &store, &mut alerter).await.unwrap();
+        runner.run(1000, &store, &mut alerter, None).await.unwrap();
         assert_eq!(alerter.alerts_emitted(), 0, "clean PG should be silent");
         let evs = store.recent_events("postgres", 5).unwrap();
         assert!(

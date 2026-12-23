@@ -7,6 +7,22 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[cfg(unix)]
 use tokio::net::UnixListener;
 
+// Operation-task subsystem: row → JSON for task.list / task.status responses.
+fn task_row_json(row: &crate::task::OperationTaskRow) -> serde_json::Value {
+    json!({
+        "id": row.id,
+        "name": row.name,
+        "operate": row.operate,
+        "resource": row.resource,
+        "status": row.status.as_str(),
+        "current_step": row.current_step,
+        "error_msg": row.error_msg,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+        "ended_at": row.ended_at,
+    })
+}
+
 // issue #20: shutdown signal (RPC Shutdown arm fires → run_daemon select receives → graceful exit).
 // UDS face is unix-only — windows has no UnixStream (the daemon uses the HTTP API face, gated in main.rs).
 #[cfg(unix)]
@@ -860,6 +876,56 @@ async fn dispatch_with_checker(
         }
         // issue #202: operator force-revoke (drain window applies, holder sees REVOKED via
         // lease.state). The v1 RevokeReason enum stays untouched — no new wire value.
+        Some(Method::TaskList) => {
+            // Operation-task subsystem: last N task rows, newest first.
+            let c = core.lock().await;
+            let rows: Vec<serde_json::Value> = c
+                .store
+                .list_tasks(20)
+                .unwrap_or_default()
+                .iter()
+                .map(task_row_json)
+                .collect();
+            make_result(json!(rows), req.id)
+        }
+        Some(Method::TaskStatus) => {
+            let id = match req.params.get("task_id").and_then(|v| v.as_str()) {
+                Some(i) if !i.is_empty() => i.to_string(),
+                _ => return make_error(-32602, "invalid params: task_id required", req.id),
+            };
+            let c = core.lock().await;
+            match c.store.get_task(&id) {
+                Ok(Some(row)) => make_result(task_row_json(&row), req.id),
+                Ok(None) => make_error(-32602, &format!("unknown task: {id}"), req.id),
+                Err(e) => make_error(-32000, &e.to_string(), req.id),
+            }
+        }
+        Some(Method::TaskCancel) => {
+            let id = match req.params.get("task_id").and_then(|v| v.as_str()) {
+                Some(i) if !i.is_empty() => i.to_string(),
+                _ => return make_error(-32602, "invalid params: task_id required", req.id),
+            };
+            let c = core.lock().await;
+            match c.store.get_task(&id) {
+                Ok(None) => make_error(-32602, &format!("unknown task: {id}"), req.id),
+                Ok(Some(row)) if row.status.is_terminal() => {
+                    make_error(-32602, &format!("task {id} already {}", row.status.as_str()), req.id)
+                }
+                Ok(Some(_)) => {
+                    let canceled = c.task_registry.cancel(&id);
+                    if canceled {
+                        tracing::info!(task = %id, "task cancel requested via RPC");
+                        make_result(json!({"ok": true, "task_id": id}), req.id)
+                    } else {
+                        // Untracked rows (executor already unregistered, or a task kind
+                        // without a runner) cannot observe the cancel — report as
+                        // invalid rather than lying ok.
+                        make_error(-32602, &format!("task {id} is not cancelable (no active runner)"), req.id)
+                    }
+                }
+                Err(e) => make_error(-32000, &e.to_string(), req.id),
+            }
+        }
         Some(Method::LeaseRevoke) => {
             if !core.lock().await.cfg.lease.enabled {
                 return make_error(

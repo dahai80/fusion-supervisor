@@ -8,7 +8,7 @@ use fusion_supervisor::rpc::client::RpcClient;
 use fusion_supervisor::rpc::schema::RpcRequest;
 use fusion_supervisor::supervisor;
 use fusion_supervisor::supervisor::SupervisorCore;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 #[derive(Parser)]
@@ -60,6 +60,27 @@ enum Commands {
     Lease {
         #[command(subcommand)]
         cmd: LeaseCmd,
+    },
+    /// Inspect or cancel persisted operation tasks (rollout, backup)
+    Task {
+        #[command(subcommand)]
+        cmd: TaskCmd,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum TaskCmd {
+    /// List the last 20 operation tasks (newest first)
+    List,
+    /// Show one operation task as JSON
+    Status {
+        /// Task id (from rollout/backup acceptance or `task list`)
+        task_id: String,
+    },
+    /// Request cooperative cancel of a running task
+    Cancel {
+        /// Task id to cancel
+        task_id: String,
     },
 }
 
@@ -127,6 +148,7 @@ async fn main() -> anyhow::Result<()> {
         Some(Commands::Shutdown) => cli_call(cfg, "shutdown").await,
         Some(Commands::Tripwire) => run_tripwire(cfg).await,
         Some(Commands::Lease { cmd }) => cli_lease(cfg, cmd).await,
+        Some(Commands::Task { cmd }) => cli_task(cfg, cmd).await,
     }
 }
 
@@ -597,6 +619,56 @@ async fn cli_lease(cfg: Config, cmd: LeaseCmd) -> anyhow::Result<()> {
         .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
         .unwrap_or_else(|| "ok".into());
     cli::print_ok(&body);
+    Ok(())
+}
+
+// Operation-task subsystem: task list/status/cancel CLI over the task.* RPC face.
+async fn cli_task(cfg: Config, cmd: TaskCmd) -> anyhow::Result<()> {
+    let (method, params) = match &cmd {
+        TaskCmd::List => ("task.list", serde_json::json!({})),
+        TaskCmd::Status { task_id } => ("task.status", serde_json::json!({"task_id": task_id})),
+        TaskCmd::Cancel { task_id } => ("task.cancel", serde_json::json!({"task_id": task_id})),
+    };
+    let mut client = connect_client(&cfg).await?;
+    let req = RpcRequest {
+        jsonrpc: "2.0".into(),
+        method: method.into(),
+        params,
+        id: 1,
+    };
+    let resp = client.call(req).await?;
+    if let Some(err) = resp.error {
+        cli::print_error(&err.message);
+        std::process::exit(1);
+    }
+    match cmd {
+        // task list renders a small table; the rest print JSON.
+        TaskCmd::List => {
+            let rows = resp.result.unwrap_or(json!([]));
+            let mut out = String::from("ID | OPERATE | RESOURCE | STATUS | STEP | UPDATED\n");
+            if let Some(arr) = rows.as_array() {
+                for r in arr {
+                    out.push_str(&format!(
+                        "{} | {} | {} | {} | {} | {}\n",
+                        r.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
+                        r.get("operate").and_then(|v| v.as_str()).unwrap_or("?"),
+                        r.get("resource").and_then(|v| v.as_str()).unwrap_or("?"),
+                        r.get("status").and_then(|v| v.as_str()).unwrap_or("?"),
+                        r.get("current_step").and_then(|v| v.as_str()).unwrap_or("-"),
+                        r.get("updated_at").and_then(|v| v.as_i64()).unwrap_or(0),
+                    ));
+                }
+            }
+            cli::print_ok(out.trim_end());
+        }
+        _ => {
+            let body = resp
+                .result
+                .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                .unwrap_or_else(|| "ok".into());
+            cli::print_ok(&body);
+        }
+    }
     Ok(())
 }
 

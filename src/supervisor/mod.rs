@@ -2141,17 +2141,37 @@ impl SupervisorCore {
     // then the run is handed to spawn; last_backup_ts advances immediately + persists (old semantics: advances even
     // on failure, preventing retry storms), failures fall back to the BackupFailed alert.
     pub fn spawn_backup(&mut self, now_ts: u64) {
-        tracing::info!("backup started (issue #10, detached)");
         let runner = crate::backup::BackupRunner::new(&self.cfg);
+        if let Err(e) = self.spawn_backup_with(runner, now_ts) {
+            tracing::warn!(err = %e, "backup not started");
+        }
+    }
+
+    // Operation-task subsystem: backup runs as a persisted task row. The row is created
+    // synchronously (per-resource exclusion: one backup at a time, resource="global") so
+    // callers get a task id before the detached dump starts.
+    pub fn spawn_backup_with(
+        &mut self,
+        mut runner: crate::backup::BackupRunner,
+        now_ts: u64,
+    ) -> Result<String> {
+        let task_id = crate::task::begin_task_exclusive_sync(&self.store, "backup", "global")?;
+        tracing::info!(task = %task_id, "backup started (issue #10, detached, tracked)");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.task_registry.register(&task_id, cancel.clone());
         spawn_backup_task(
             runner,
             self.store.clone(),
+            self.task_registry.clone(),
+            task_id.clone(),
+            cancel,
             self.cfg.alert_dedup_sec,
             self.cfg.alert_url.clone(),
             now_ts,
         );
         self.last_backup_ts = now_ts;
         self.store.set_meta("last_backup_ts", now_ts);
+        Ok(task_id)
     }
 
     // issue #10: schedule check. Due (now >= last + schedule) → trigger backup.
@@ -2718,6 +2738,9 @@ async fn record_job_outcome(
 fn spawn_backup_task(
     mut runner: crate::backup::BackupRunner,
     store: Arc<HistoryStore>,
+    registry: Arc<crate::task::TaskRegistry>,
+    task_id: String,
+    cancel: tokio_util::sync::CancellationToken,
     alert_dedup_sec: u64,
     alert_url: String,
     now_ts: u64,
@@ -2741,7 +2764,35 @@ fn spawn_backup_task(
         rt.block_on(async move {
             let mut alerter = crate::alert::Alerter::new(alert_dedup_sec, alert_url)
                 .with_event_sink(make_event_sink(store.clone()));
-            match runner.run(now_ts, &store, &mut alerter).await {
+            // The dump itself is a blocking spawn — cancel is cooperative only: honored
+            // at completion, a mid-dump cancel cannot abort the running process.
+            let res = runner.run(now_ts, &store, &mut alerter, Some(&task_id)).await;
+            let status = if cancel.is_cancelled() {
+                crate::task::TaskStatus::Canceled
+            } else {
+                match &res {
+                    Ok(()) => crate::task::TaskStatus::Success,
+                    Err(_) => crate::task::TaskStatus::Failed,
+                }
+            };
+            let msg = match &res {
+                Ok(()) => None,
+                Err(e) => Some(format!("backup failed: {e}")),
+            };
+            if let Err(e) = store.update_task(&task_id, |r| {
+                r.status = status;
+                r.error_msg = msg.clone();
+                r.ended_at = Some(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0),
+                );
+            }) {
+                tracing::error!(task = %task_id, err = %e, "backup task terminal write failed");
+            }
+            registry.unregister(&task_id);
+            match res {
                 Ok(()) => tracing::info!("backup done (detached)"),
                 Err(e) => tracing::error!(err = %e, "backup failed (fail-closed already alerted)"),
             }

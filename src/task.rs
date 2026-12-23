@@ -354,9 +354,17 @@ pub async fn run_task_registered(
     subtasks: Vec<SubTask>,
 ) -> Result<String> {
     let id = id.to_string();
-    let cancel = registry
-        .token_for(&id)
-        .unwrap_or_else(CancellationToken::new);
+    // Register a fresh token when the caller didn't pre-register one — every running
+    // task must be cancelable via the registry (task.cancel RPC), not just tasks whose
+    // caller remembered to register.
+    let cancel = match registry.token_for(&id) {
+        Some(t) => t,
+        None => {
+            let t = CancellationToken::new();
+            registry.register(&id, t.clone());
+            t
+        }
+    };
     let span = tracing::info_span!("op_task", task = %id);
     let ctx = TaskContext {
         task_id: id.clone(),
@@ -378,10 +386,18 @@ pub async fn run_task_registered(
         store.update_task(&id, |r| r.current_step = Some(st.name.to_string()))?;
 
         let mut attempt: u32 = 0;
+        let mut canceled_mid_step = false;
         let step_result = loop {
             // Action is Fn (idempotent ops: drain/stop/start/probe) so retry
-            // attempts can re-invoke it.
-            let attempt_res = tokio::time::timeout(st.timeout, (st.action)(ctx.clone())).await;
+            // attempts can re-invoke it. Cancel wins over the in-flight action —
+            // a mid-step task.cancel must not wait out the step's timeout.
+            let attempt_res = tokio::select! {
+                r = tokio::time::timeout(st.timeout, (st.action)(ctx.clone())) => r,
+                _ = cancel.cancelled() => {
+                    canceled_mid_step = true;
+                    break Err(anyhow::anyhow!("canceled during step"));
+                }
+            };
             match attempt_res {
                 Ok(Ok(())) => break Ok(()),
                 Ok(Err(e)) => {
@@ -404,6 +420,10 @@ pub async fn run_task_registered(
             }
         };
 
+        if canceled_mid_step {
+            outcome = Some((TaskStatus::Canceled, "canceled during step".to_string()));
+            break;
+        }
         if let Err(e) = step_result {
             tracing::error!(step = st.name, err = %e, "task step failed");
             outcome = Some((TaskStatus::Failed, format!("step {}: {}", st.name, e)));
@@ -466,6 +486,41 @@ fn now_epoch_secs() -> i64 {
 // no in-memory flag to lose.
 pub async fn begin_task_exclusive(
     store: &Arc<crate::store::HistoryStore>,
+    operate: &str,
+    resource: &str,
+) -> Result<String> {
+    if let Some(existing) = store.find_executing_by_resource(resource)? {
+        bail!(
+            "TaskIsExecutingFor({}): task {} started step '{}'",
+            resource,
+            existing.id,
+            existing.current_step.unwrap_or_default()
+        );
+    }
+    let id = new_task_id();
+    let now = now_epoch_secs();
+    store.create_task(&OperationTaskRow {
+        id: id.clone(),
+        name: format!("{operate} {resource}"),
+        operate: operate.to_string(),
+        resource: resource.to_string(),
+        status: TaskStatus::Executing,
+        current_step: None,
+        error_msg: None,
+        log_file: None,
+        resource_id: None,
+        created_at: now,
+        updated_at: now,
+        ended_at: None,
+    })?;
+    Ok(id)
+}
+
+// Sync twin of begin_task_exclusive for non-async call sites (spawn_backup runs
+// under the core mutex in a sync fn). No await inside the async version, so the
+// two are behaviorally identical.
+pub fn begin_task_exclusive_sync(
+    store: &crate::store::HistoryStore,
     operate: &str,
     resource: &str,
 ) -> Result<String> {
