@@ -126,6 +126,8 @@ pub struct SupervisorCore {
     // issue #37: Arc — the Alerter's event-persist sink needs to hold a clone of the store
     // (alert chokepoint writes the event table uniformly, shared by native + compose).
     pub store: Arc<HistoryStore>,
+    // Daemon-lifetime operation-task registry (cancel tokens keyed by task id).
+    pub task_registry: Arc<crate::task::TaskRegistry>,
     pub alerter: Alerter,
     pub cfg: Config,
     // Injected start function (prod = bash start.sh, test = fake). Signature: (repo_dir, cmd) -> Result
@@ -176,6 +178,145 @@ pub struct SupervisorCore {
     // one exec runs outside the core lock; entries expire after start_timeout + slack so a
     // caller that dies between prepare and finish cannot block the service forever.
     start_in_flight: std::collections::HashMap<String, u64>,
+}
+
+// ---- Rollout as operation-task subtasks (operation-task subsystem) ----
+// Each phase is a free-standing async fn so the executor can wrap them as SubTasks.
+// drain/stop/start are quick and lock the core briefly; prewarm locks per round so
+// the core mutex is never held across the 1s sleep (issue #113 rule).
+
+pub type SharedCore = Arc<tokio::sync::Mutex<SupervisorCore>>;
+
+pub async fn rollout_via(
+    core: &SharedCore,
+    service: &str,
+    now_ts: u64,
+    grace: u64,
+    prewarm_timeout: u64,
+) -> Result<()> {
+    rollout_step_drain(core, service, now_ts, grace).await?;
+    rollout_step_stop_and_verify(core, service).await?;
+    rollout_step_invoke_start(core, service, now_ts).await?;
+    rollout_step_prewarm(
+        core,
+        service,
+        now_ts,
+        prewarm_timeout,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+}
+
+pub async fn rollout_step_drain(
+    core: &SharedCore,
+    service: &str,
+    now_ts: u64,
+    grace: u64,
+) -> Result<()> {
+    let mut c = core.lock().await;
+    let r = c
+        .runners
+        .iter_mut()
+        .find(|r| r.def.name == service)
+        .ok_or_else(|| anyhow::anyhow!("unknown service: {service}"))?;
+    // 1. drain (mark Draining + grace)
+    r.begin_drain(grace, now_ts)?;
+    tracing::info!(svc = %service, grace, "rollout: drain started");
+    // 2. Wait out the grace period (drain completes) — in production the tick advances to Stopped; here mark Stopped directly and proceed to start
+    r.state = runner::State::Stopped;
+    r.drain_grace_until = None;
+    Ok(())
+}
+
+pub async fn rollout_step_stop_and_verify(core: &SharedCore, service: &str) -> Result<()> {
+    // 2.5 issue #96: actually stop the old process and verify port release — rollout previously never stopped,
+    // the new process died colliding with the registered port, and prewarm probes hit the old listener → "ok" but code never replaced
+    let old_pid = read_pidfile_pid(service);
+    let mut c = core.lock().await;
+    c.stop_and_verify(service, true).await?;
+    tracing::info!(svc = %service, old_pid, "rollout: old process stopped, starting new process");
+    Ok(())
+}
+
+pub async fn rollout_step_invoke_start(
+    core: &SharedCore,
+    service: &str,
+    now_ts: u64,
+) -> Result<()> {
+    let mut c = core.lock().await;
+    // 3. start (reuse runner.invoke_start; 1-arg start.sh reads its own .env)
+    let r = c
+        .runners
+        .iter_mut()
+        .find(|r| r.def.name == service)
+        .ok_or_else(|| anyhow::anyhow!("unknown service: {service}"))?;
+    if let Err(e) = r.invoke_start() {
+        tracing::error!(svc = %service, err = %e, "rollout: start failed");
+        let _ = c
+            .alerter
+            .alert(crate::alert::Alert {
+                service: service.to_string(),
+                kind: crate::alert::AlertKind::RolloutPrewarmFailed,
+                detail: format!("start fail: {e}"),
+                ts: now_ts,
+            })
+            .await;
+        anyhow::bail!("rollout start fail: {e}");
+    }
+    r.state = runner::State::Starting;
+    // issue #126: on rollout start success record the boot grace deadline
+    r.set_boot_grace(now_ts);
+    tracing::info!(svc = %service, "rollout: start done, prewarm waiting for health");
+    Ok(())
+}
+
+pub async fn rollout_step_prewarm(
+    core: &SharedCore,
+    service: &str,
+    _now_ts: u64,
+    prewarm_timeout: u64,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    // 4. prewarm: probe loop; reaching Healthy = success
+    // issue #96 companion defect: the loop previously advanced time via t+=1 with no sleep — 60 probes
+    // exhausted the "60s" budget in microseconds and misjudged a timeout before start even finished
+    // (the old implementation masked this by probing straight onto the old listener). Now a real 1s sleep
+    // per round, budget = wall-clock seconds (Instant timing, not mixed with injected now_ts — the tests' now_ts is simulated).
+    // Operation-task subsystem: the loop also honors the task cancel token between rounds.
+    let prewarm_start = std::time::Instant::now();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        if cancel.is_cancelled() {
+            anyhow::bail!("rollout canceled during prewarm");
+        }
+        let t = now_unix();
+        let mut c = core.lock().await;
+        if prewarm_start.elapsed() >= std::time::Duration::from_secs(prewarm_timeout) {
+            tracing::error!(svc = %service, prewarm_timeout, "rollout: prewarm timed out without reaching Healthy");
+            if let Some(r) = c.runners.iter_mut().find(|r| r.def.name == service) {
+                r.state = runner::State::Stopped;
+            }
+            let _ = c
+                .alerter
+                .alert(crate::alert::Alert {
+                    service: service.to_string(),
+                    kind: crate::alert::AlertKind::RolloutPrewarmFailed,
+                    detail: format!("prewarm timeout {prewarm_timeout}s, not healthy"),
+                    ts: t,
+                })
+                .await;
+            anyhow::bail!("rollout prewarm timeout: {service} not healthy in {prewarm_timeout}s");
+        }
+        let Some(r) = c.runners.iter_mut().find(|r| r.def.name == service) else {
+            anyhow::bail!("unknown service: {service}");
+        };
+        let result = r.probe_once();
+        if matches!(result, ProbeResult::Healthy { .. }) {
+            r.state = runner::State::Healthy;
+            tracing::info!(svc = %service, "rollout: prewarm reached Healthy, rollout complete");
+            return Ok(());
+        }
+    }
 }
 
 impl SupervisorCore {
@@ -276,6 +417,7 @@ impl SupervisorCore {
         Ok(Self {
             runners,
             store,
+            task_registry: Arc::new(crate::task::TaskRegistry::new()),
             alerter,
             cfg,
             start_fn: Arc::new(real_start_pair),
@@ -393,6 +535,7 @@ impl SupervisorCore {
             compose_ps_fail_latched: false,
             // issue #183: tests keep the rescue disabled (no real brew/socket side effects);
             // a test that needs it overrides the field directly
+            task_registry: Arc::new(crate::task::TaskRegistry::new()),
             pg_rescue: None,
             lease,
             drift_latched: std::collections::HashMap::new(),
@@ -1991,92 +2134,6 @@ impl SupervisorCore {
 
     // issue #9: zero-downtime rollout — drain→stop→start→prewarm(Healthy gate)→clear drain flags.
     // prewarm: probe loop; reaching Healthy returns success immediately and clears drain (rollout complete).
-    // Timeout without Healthy → RolloutPrewarmFailed alert + stays Stopped (no rollback, caller decides).
-    // now_ts=start timestamp; grace=drain grace; prewarm_timeout=probe timeout.
-    pub async fn rollout(
-        &mut self,
-        service: &str,
-        now_ts: u64,
-        grace: u64,
-        prewarm_timeout: u64,
-    ) -> Result<()> {
-        {
-            let r = self
-                .runners
-                .iter_mut()
-                .find(|r| r.def.name == service)
-                .ok_or_else(|| anyhow::anyhow!("unknown service: {service}"))?;
-            // 1. drain (mark Draining + grace)
-            r.begin_drain(grace, now_ts)?;
-            tracing::info!(svc = %service, grace, "rollout: drain started");
-            // 2. Wait out the grace period (drain completes) — in production the tick advances to Stopped; here mark Stopped directly and proceed to start
-            r.state = runner::State::Stopped;
-            r.drain_grace_until = None;
-        }
-        tracing::info!(svc = %service, "rollout: drain done, stopping service");
-        // 2.5 issue #96: actually stop the old process and verify port release — rollout previously never stopped,
-        // the new process died colliding with the registered port, and prewarm probes hit the old listener → "ok" but code never replaced
-        let old_pid = read_pidfile_pid(service);
-        self.stop_and_verify(service, true).await?;
-        tracing::info!(svc = %service, old_pid, "rollout: old process stopped, starting new process");
-        // 3. start (reuse runner.invoke_start; 1-arg start.sh reads its own .env)
-        let r = self
-            .runners
-            .iter_mut()
-            .find(|r| r.def.name == service)
-            .ok_or_else(|| anyhow::anyhow!("unknown service: {service}"))?;
-        if let Err(e) = r.invoke_start() {
-            tracing::error!(svc = %service, err = %e, "rollout: start failed");
-            let _ = self
-                .alerter
-                .alert(crate::alert::Alert {
-                    service: service.to_string(),
-                    kind: crate::alert::AlertKind::RolloutPrewarmFailed,
-                    detail: format!("start fail: {e}"),
-                    ts: now_ts,
-                })
-                .await;
-            anyhow::bail!("rollout start fail: {e}");
-        }
-        r.state = runner::State::Starting;
-        // issue #126: on rollout start success record the boot grace deadline
-        r.set_boot_grace(now_ts);
-        tracing::info!(svc = %service, "rollout: start done, prewarm waiting for health");
-        // 4. prewarm: probe loop; reaching Healthy = success
-        // issue #96 companion defect: the loop previously advanced time via t+=1 with no sleep — 60 probes
-        // exhausted the "60s" budget in microseconds and misjudged a timeout before start even finished
-        // (the old implementation masked this by probing straight onto the old listener). Now a real 1s sleep
-        // per round, budget = wall-clock seconds (Instant timing, not mixed with injected now_ts — the tests' now_ts is simulated).
-        let prewarm_start = std::time::Instant::now();
-        let mut t;
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            t = now_unix();
-            if prewarm_start.elapsed() >= std::time::Duration::from_secs(prewarm_timeout) {
-                tracing::error!(svc = %service, prewarm_timeout, "rollout: prewarm timed out without reaching Healthy");
-                r.state = runner::State::Stopped;
-                let _ = self
-                    .alerter
-                    .alert(crate::alert::Alert {
-                        service: service.to_string(),
-                        kind: crate::alert::AlertKind::RolloutPrewarmFailed,
-                        detail: format!("prewarm timeout {prewarm_timeout}s, not healthy"),
-                        ts: t,
-                    })
-                    .await;
-                anyhow::bail!(
-                    "rollout prewarm timeout: {service} not healthy in {prewarm_timeout}s"
-                );
-            }
-            let result = r.probe_once();
-            if matches!(result, ProbeResult::Healthy { .. }) {
-                r.state = runner::State::Healthy;
-                tracing::info!(svc = %service, "rollout: prewarm reached Healthy, rollout complete");
-                return Ok(());
-            }
-        }
-    }
-
     // issue #10: run one backup (Postgres + Qdrant → FUSION_BACKUP_TARGET).
     // issue #113: converted to a detached task — the old implementation held the core Mutex for the whole
     // await (2GB dump ~15min), leaving /api/v1/status /metrics /up unresponsive throughout
@@ -5795,13 +5852,17 @@ mod tests {
             },
         );
         core.runners[0].state = runner::State::Healthy;
-        // rollout: grace=5, prewarm_timeout=10
-        core.rollout("fusion-mlx", 1000, 5, 10).await.unwrap();
-        assert!(
-            matches!(core.runners[0].state, runner::State::Healthy),
-            "should be Healthy after a successful rollout"
-        );
-        assert!(core.runners[0].drain_grace_until.is_none());
+        // rollout: grace=5, prewarm_timeout=10 (operation-task subsystem: rollout_via over SharedCore)
+        let shared: SharedCore = Arc::new(tokio::sync::Mutex::new(core));
+        rollout_via(&shared, "fusion-mlx", 1000, 5, 10).await.unwrap();
+        {
+            let c = shared.lock().await;
+            assert!(
+                matches!(c.runners[0].state, runner::State::Healthy),
+                "should be Healthy after a successful rollout"
+            );
+            assert!(c.runners[0].drain_grace_until.is_none());
+        }
         // issue #96: rollout must stop the old process before starting
         let got = calls.lock().unwrap().clone();
         assert_eq!(
@@ -5824,10 +5885,11 @@ mod tests {
         );
         core.runners[0].state = runner::State::Healthy;
         // prewarm_timeout=3 → times out quickly
-        let res = core.rollout("fusion-mlx", 1000, 5, 3).await;
+        let shared: SharedCore = Arc::new(tokio::sync::Mutex::new(core));
+        let res = rollout_via(&shared, "fusion-mlx", 1000, 5, 3).await;
         assert!(res.is_err(), "prewarm timeout should return Err");
         assert!(
-            matches!(core.runners[0].state, runner::State::Stopped),
+            matches!(shared.lock().await.runners[0].state, runner::State::Stopped),
             "prewarm failure should stay Stopped (no rollback)"
         );
     }
@@ -6715,7 +6777,8 @@ mod tests {
         core.runners[0].state = runner::State::Healthy;
         // probe unhealthy → stop verified immediately; start verb resolves to "start"
         // (restart_cmd_for has no restart verb for this service), prewarm recovers Healthy.
-        core.rollout("fusion-multi-node-agent", 1000, 0, 5)
+        let shared: SharedCore = Arc::new(tokio::sync::Mutex::new(core));
+        rollout_via(&shared, "fusion-multi-node-agent", 1000, 0, 5)
             .await
             .unwrap();
         let stops: Vec<_> = calls

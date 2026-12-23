@@ -522,19 +522,103 @@ async fn dispatch_with_checker(
                 tracing::warn!(svc = %svc, error = %message, "manual rollout safety refusal");
                 return make_error(-32000, &message, req.id);
             }
-            let mut c = core.lock().await;
-            let grace = c.cfg.drain_grace_sec;
-            let prewarm_timeout = c.cfg.rollout_prewarm_timeout_sec;
-            match c.rollout(&svc, now_ts, grace, prewarm_timeout).await {
-                Ok(()) => {
-                    tracing::info!(svc = %svc, "rollout ok (prewarm healthy)");
-                    make_result(json!("ok"), req.id)
+            // Operation-task subsystem: rollout runs as a persisted task. The RPC returns
+            // the task_id immediately (task runs detached); `task status` is the progress source.
+            let (task_id, grace, prewarm_timeout, registry) = {
+                let mut c = core.lock().await;
+                // Validate before creating the task row — an unknown service must not
+                // leave a doomed Executing row behind.
+                if !c.runners.iter().any(|r| r.def.name == svc) {
+                    return make_error(-32602, &format!("unknown service: {svc}"), req.id);
                 }
-                Err(e) => {
-                    tracing::warn!(svc = %svc, err = %e, "rollout fail");
-                    make_error(-32000, &format!("rollout fail: {e}"), req.id)
+                let grace = c.cfg.drain_grace_sec;
+                let prewarm_timeout = c.cfg.rollout_prewarm_timeout_sec;
+                match crate::task::begin_task_exclusive(&c.store, "rollout", &svc).await {
+                    Ok(id) => (id, grace, prewarm_timeout, c.task_registry.clone()),
+                    Err(e) => {
+                        tracing::warn!(svc = %svc, err = %e, "rollout rejected by resource exclusion");
+                        return make_error(
+                            -32000,
+                            &format!("task already executing: {e}"),
+                            req.id,
+                        );
+                    }
                 }
-            }
+            };
+            let core_task = core.clone();
+            let svc_task = svc.clone();
+            let subtasks = vec![
+                crate::task::SubTask::new("drain", {
+                    let core = core_task.clone();
+                    let svc = svc_task.clone();
+                    move |_| {
+                        let core = core.clone();
+                        let svc = svc.clone();
+                        Box::pin(async move {
+                            crate::supervisor::rollout_step_drain(&core, &svc, now_ts, grace).await
+                        })
+                    }
+                }),
+                crate::task::SubTask::new("stop_and_verify", {
+                    let core = core_task.clone();
+                    let svc = svc_task.clone();
+                    move |_| {
+                        let core = core.clone();
+                        let svc = svc.clone();
+                        Box::pin(async move {
+                            crate::supervisor::rollout_step_stop_and_verify(&core, &svc).await
+                        })
+                    }
+                }),
+                crate::task::SubTask::new("invoke_start", {
+                    let core = core_task.clone();
+                    let svc = svc_task.clone();
+                    move |_| {
+                        let core = core.clone();
+                        let svc = svc.clone();
+                        Box::pin(async move {
+                            crate::supervisor::rollout_step_invoke_start(&core, &svc, now_ts).await
+                        })
+                    }
+                }),
+                crate::task::SubTask::new("prewarm", {
+                    let core = core_task.clone();
+                    let svc = svc_task.clone();
+                    move |ctx: crate::task::TaskContext| {
+                        let core = core.clone();
+                        let svc = svc.clone();
+                        let cancel = ctx.cancel.clone();
+                        Box::pin(async move {
+                            crate::supervisor::rollout_step_prewarm(
+                                &core, &svc, now_ts, prewarm_timeout, cancel,
+                            )
+                            .await
+                        })
+                    }
+                }),
+            ];
+            let registry_run = registry.clone();
+            let task_id_run = task_id.clone();
+            tokio::spawn(async move {
+                if let Err(e) = crate::task::run_task_registered(
+                    {
+                        let c = core_task.lock().await;
+                        c.store.clone()
+                    },
+                    registry_run,
+                    &task_id_run,
+                    &format!("rollout {svc_task}"),
+                    "rollout",
+                    &svc_task,
+                    subtasks,
+                )
+                .await
+                {
+                    tracing::error!(task = %task_id_run, err = %e, "rollout task failed to run");
+                }
+            });
+            tracing::info!(svc = %svc, task = %task_id, "rollout accepted as operation task");
+            make_result(json!({"ok": true, "task_id": task_id}), req.id)
         }
         // issue #20: Top is a client-side command (cli_top loops cli_status), no server RPC needed.
         Some(Method::Top) => make_error(
