@@ -20,7 +20,7 @@ Format follows Keep a Changelog; entries cite the issue or commit that
 carried the change. Version in `Cargo.toml` is the single source of truth
 for the current version.
 
-## Unreleased
+## v0.1.108
 
 ### Changed
 - #232: run the redundant Cargo check CI job on Ubuntu while retaining macOS
