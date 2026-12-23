@@ -32,12 +32,7 @@ fn cfg(prewarm_timeout: u64) -> fusion_supervisor::config::Config {
     }
 }
 
-async fn rpc_call(
-    client: &mut RpcClient,
-    method: &str,
-    params: Value,
-    id: i64,
-) -> RpcResponse {
+async fn rpc_call(client: &mut RpcClient, method: &str, params: Value, id: i64) -> RpcResponse {
     let req = RpcRequest {
         jsonrpc: "2.0".into(),
         method: method.into(),
@@ -49,13 +44,20 @@ async fn rpc_call(
 
 async fn serve(
     core: SupervisorCore,
-) -> (Arc<tokio::sync::Mutex<SupervisorCore>>, String, tokio::task::JoinHandle<()>) {
+) -> (
+    Arc<tokio::sync::Mutex<SupervisorCore>>,
+    String,
+    tokio::task::JoinHandle<()>,
+) {
     let core_arc = Arc::new(tokio::sync::Mutex::new(core));
     // Unique per call: parallel tests in one process share the pid, and a reused
     // UDS path lets the second bind steal the first server's socket.
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let sock = format!("/tmp/fusion-sv-task-rollout-{}-{seq}.sock", std::process::id());
+    let sock = format!(
+        "/tmp/fusion-sv-task-rollout-{}-{seq}.sock",
+        std::process::id()
+    );
     let _ = std::fs::remove_file(&sock);
     let core_serve = core_arc.clone();
     let sock_clone = sock.clone();
@@ -86,7 +88,10 @@ async fn test_task_rollout_creates_task_row_and_reaches_success() {
         vec![def("fusion-rag", 11436)],
         cfg(15),
         move |_: &fusion_supervisor::probe::ProbeSpec| {
-            qc.lock().unwrap().pop_front().unwrap_or(ProbeResult::Healthy { latency_ms: 1 })
+            qc.lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(ProbeResult::Healthy { latency_ms: 1 })
         },
         |_, _, _| Ok(()),
     );
@@ -94,25 +99,29 @@ async fn test_task_rollout_creates_task_row_and_reaches_success() {
     // Drain step requires the runner to be Healthy/Starting/Unhealthy; default is Stopped.
     core_arc.lock().await.runners[0].state = fusion_supervisor::supervisor::runner::State::Healthy;
     let mut client = RpcClient::connect(&sock).await.unwrap();
-    let resp = rpc_call(
-        &mut client,
-        "rollout",
-        json!({"service": "fusion-rag"}),
-        1,
-    )
-    .await;
+    let resp = rpc_call(&mut client, "rollout", json!({"service": "fusion-rag"}), 1).await;
     let task_id = resp
         .result
         .as_ref()
         .and_then(|r| r.get("task_id"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    assert!(task_id.is_some(), "rollout response must carry task_id, got {:?}", resp.result);
+    assert!(
+        task_id.is_some(),
+        "rollout response must carry task_id, got {:?}",
+        resp.result
+    );
     let task_id = task_id.unwrap();
     // Poll the persisted row (through the same store the daemon writes) until terminal.
     let mut terminal = None;
     for _ in 0..100 {
-        let row = core_arc.lock().await.store.get_task(&task_id).unwrap().unwrap();
+        let row = core_arc
+            .lock()
+            .await
+            .store
+            .get_task(&task_id)
+            .unwrap()
+            .unwrap();
         if row.status.is_terminal() {
             terminal = Some(row);
             break;
@@ -120,7 +129,12 @@ async fn test_task_rollout_creates_task_row_and_reaches_success() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     let row = terminal.expect("rollout task must reach a terminal state");
-    assert_eq!(row.status, TaskStatus::Success, "error: {:?}", row.error_msg);
+    assert_eq!(
+        row.status,
+        TaskStatus::Success,
+        "error: {:?}",
+        row.error_msg
+    );
     assert_eq!(row.operate, "rollout");
     assert_eq!(row.resource, "fusion-rag");
     assert_eq!(row.current_step.as_deref(), Some("prewarm"));
@@ -157,9 +171,12 @@ async fn test_task_rollout_rejects_concurrent_same_service() {
         vec![def("fusion-rag", 11436)],
         cfg(20),
         move |_: &fusion_supervisor::probe::ProbeSpec| {
-            qc.lock().unwrap().pop_front().unwrap_or(ProbeResult::Unhealthy {
-                reason: UnhealthyReason::ConnectionRefused,
-            })
+            qc.lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(ProbeResult::Unhealthy {
+                    reason: UnhealthyReason::ConnectionRefused,
+                })
         },
         |_, _, _| Ok(()),
     );
@@ -168,9 +185,15 @@ async fn test_task_rollout_rejects_concurrent_same_service() {
     core_arc.lock().await.runners[0].state = fusion_supervisor::supervisor::runner::State::Healthy;
     let mut client = RpcClient::connect(&sock).await.unwrap();
     let first = rpc_call(&mut client, "rollout", json!({"service": "fusion-rag"}), 1).await;
-    assert!(first.error.is_none(), "first rollout must be accepted: {:?}", first.error);
+    assert!(
+        first.error.is_none(),
+        "first rollout must be accepted: {:?}",
+        first.error
+    );
     let second = rpc_call(&mut client, "rollout", json!({"service": "fusion-rag"}), 2).await;
-    let err = second.error.expect("second concurrent rollout must be rejected");
+    let err = second
+        .error
+        .expect("second concurrent rollout must be rejected");
     assert_eq!(err.code, -32000);
     assert!(
         err.message.contains("task already executing"),
@@ -180,7 +203,11 @@ async fn test_task_rollout_rejects_concurrent_same_service() {
     // Different service is not blocked by the first task.
     let third = rpc_call(&mut client, "rollout", json!({"service": "fusion-mlx"}), 3).await;
     assert!(
-        third.error.as_ref().map(|e| e.message.contains("unknown service")).unwrap_or(false),
+        third
+            .error
+            .as_ref()
+            .map(|e| e.message.contains("unknown service"))
+            .unwrap_or(false),
         "different service must not hit the exclusion (unknown service expected here): {:?}",
         third.error
     );

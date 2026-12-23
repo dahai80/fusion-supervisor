@@ -29,7 +29,9 @@ fn core() -> Arc<tokio::sync::Mutex<SupervisorCore>> {
     )))
 }
 
-async fn serve(core: Arc<tokio::sync::Mutex<SupervisorCore>>) -> (String, tokio::task::JoinHandle<()>) {
+async fn serve(
+    core: Arc<tokio::sync::Mutex<SupervisorCore>>,
+) -> (String, tokio::task::JoinHandle<()>) {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let sock = format!("/tmp/fusion-sv-task-cmds-{}-{seq}.sock", std::process::id());
@@ -87,7 +89,11 @@ impl EnvGuard {
         let lock = env_lock();
         let prev = std::env::var(key).ok();
         unsafe { std::env::set_var(key, val) };
-        Self { key, prev, _lock: lock }
+        Self {
+            key,
+            prev,
+            _lock: lock,
+        }
     }
 }
 impl Drop for EnvGuard {
@@ -105,9 +111,10 @@ async fn test_task_list_and_status_roundtrip() {
     // Spawn a real (slow) task through the daemon's own registry + store.
     let (task_id, reg) = {
         let guard = c.lock().await;
-        let id = fusion_supervisor::task::begin_task_exclusive(&guard.store, "rollout", "fusion-rag")
-            .await
-            .unwrap();
+        let id =
+            fusion_supervisor::task::begin_task_exclusive(&guard.store, "rollout", "fusion-rag")
+                .await
+                .unwrap();
         let reg = guard.task_registry.clone();
         let store = guard.store.clone();
         let id_run = id.clone();
@@ -146,7 +153,10 @@ async fn test_task_list_and_status_roundtrip() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    assert!(saw_step, "task.status must expose current_step while executing");
+    assert!(
+        saw_step,
+        "task.status must expose current_step while executing"
+    );
     // task.list: the task appears.
     let resp = rpc(&sock, "task.list", json!({})).await;
     let list = resp.result.expect("task.list must return rows");
@@ -156,7 +166,10 @@ async fn test_task_list_and_status_roundtrip() {
         .iter()
         .filter_map(|r| r.get("id").and_then(|v| v.as_str()))
         .collect();
-    assert!(ids.contains(&task_id.as_str()), "task.list must contain {task_id}: {ids:?}");
+    assert!(
+        ids.contains(&task_id.as_str()),
+        "task.list must contain {task_id}: {ids:?}"
+    );
     // Wait out the slow step so the detached task ends before the store drops.
     for _ in 0..50 {
         let done = c
@@ -182,9 +195,10 @@ async fn test_task_cancel_marks_canceled() {
     let c = core();
     let (task_id, reg) = {
         let guard = c.lock().await;
-        let id = fusion_supervisor::task::begin_task_exclusive(&guard.store, "rollout", "fusion-rag")
-            .await
-            .unwrap();
+        let id =
+            fusion_supervisor::task::begin_task_exclusive(&guard.store, "rollout", "fusion-rag")
+                .await
+                .unwrap();
         let reg = guard.task_registry.clone();
         let store = guard.store.clone();
         let id_run = id.clone();
@@ -214,7 +228,11 @@ async fn test_task_cancel_marks_canceled() {
     let (sock, server) = serve(c.clone()).await;
     // Cancel while the long step runs; the executor honors it between steps.
     let resp = rpc(&sock, "task.cancel", json!({"task_id": task_id})).await;
-    assert!(resp.error.is_none(), "task.cancel must succeed: {:?}", resp.error);
+    assert!(
+        resp.error.is_none(),
+        "task.cancel must succeed: {:?}",
+        resp.error
+    );
     let _ = reg.cancel(&task_id);
     let mut canceled = false;
     for _ in 0..100 {
@@ -244,12 +262,14 @@ async fn test_backup_creates_task_row() {
     let _d = EnvGuard::set("FUSION_BACKUP_DATE", "20261223");
     let c = core();
     // Injectable dump that sleeps long enough for the row to be seen mid-flight.
-    let dump: fusion_supervisor::backup::DumpFn = Arc::new(|_bin: &str, _args: &[&str], out: &std::path::Path| {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        std::fs::write(out, b"fake pg dump")?;
-        Ok(1)
-    });
-    let exec: fusion_supervisor::backup::ExecFn = Arc::new(|_svc: &str, _args: &[&str]| Ok(b"x".to_vec()));
+    let dump: fusion_supervisor::backup::DumpFn =
+        Arc::new(|_bin: &str, _args: &[&str], out: &std::path::Path| {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            std::fs::write(out, b"fake pg dump")?;
+            Ok(1)
+        });
+    let exec: fusion_supervisor::backup::ExecFn =
+        Arc::new(|_svc: &str, _args: &[&str]| Ok(b"x".to_vec()));
     let runner = fusion_supervisor::backup::BackupRunner::new_with_exec(
         exec,
         Some(target.path().to_path_buf()),
@@ -261,7 +281,13 @@ async fn test_backup_creates_task_row() {
         guard.spawn_backup_with(runner, 1_700_000_000).unwrap()
     };
     // Row exists immediately (created synchronously before detach).
-    let row = c.lock().await.store.get_task(&task_id).unwrap().expect("row must exist");
+    let row = c
+        .lock()
+        .await
+        .store
+        .get_task(&task_id)
+        .unwrap()
+        .expect("row must exist");
     assert_eq!(row.operate, "backup");
     assert_eq!(row.resource, "global");
     // Poll to terminal: Success with current_step == "finalize" (last step reached).
@@ -275,6 +301,11 @@ async fn test_backup_creates_task_row() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     let r = final_row.expect("backup task must reach terminal state");
-    assert_eq!(r.status, fusion_supervisor::task::TaskStatus::Success, "error: {:?}", r.error_msg);
+    assert_eq!(
+        r.status,
+        fusion_supervisor::task::TaskStatus::Success,
+        "error: {:?}",
+        r.error_msg
+    );
     assert_eq!(r.current_step.as_deref(), Some("finalize"));
 }

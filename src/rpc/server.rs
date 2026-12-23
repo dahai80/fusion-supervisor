@@ -553,11 +553,7 @@ async fn dispatch_with_checker(
                     Ok(id) => (id, grace, prewarm_timeout, c.task_registry.clone()),
                     Err(e) => {
                         tracing::warn!(svc = %svc, err = %e, "rollout rejected by resource exclusion");
-                        return make_error(
-                            -32000,
-                            &format!("task already executing: {e}"),
-                            req.id,
-                        );
+                        return make_error(-32000, &format!("task already executing: {e}"), req.id);
                     }
                 }
             };
@@ -606,7 +602,11 @@ async fn dispatch_with_checker(
                         let cancel = ctx.cancel.clone();
                         Box::pin(async move {
                             crate::supervisor::rollout_step_prewarm(
-                                &core, &svc, now_ts, prewarm_timeout, cancel,
+                                &core,
+                                &svc,
+                                now_ts,
+                                prewarm_timeout,
+                                cancel,
                             )
                             .await
                         })
@@ -908,9 +908,11 @@ async fn dispatch_with_checker(
             let c = core.lock().await;
             match c.store.get_task(&id) {
                 Ok(None) => make_error(-32602, &format!("unknown task: {id}"), req.id),
-                Ok(Some(row)) if row.status.is_terminal() => {
-                    make_error(-32602, &format!("task {id} already {}", row.status.as_str()), req.id)
-                }
+                Ok(Some(row)) if row.status.is_terminal() => make_error(
+                    -32602,
+                    &format!("task {id} already {}", row.status.as_str()),
+                    req.id,
+                ),
                 Ok(Some(_)) => {
                     let canceled = c.task_registry.cancel(&id);
                     if canceled {
@@ -920,7 +922,11 @@ async fn dispatch_with_checker(
                         // Untracked rows (executor already unregistered, or a task kind
                         // without a runner) cannot observe the cancel — report as
                         // invalid rather than lying ok.
-                        make_error(-32602, &format!("task {id} is not cancelable (no active runner)"), req.id)
+                        make_error(
+                            -32602,
+                            &format!("task {id} is not cancelable (no active runner)"),
+                            req.id,
+                        )
                     }
                 }
                 Err(e) => make_error(-32000, &e.to_string(), req.id),

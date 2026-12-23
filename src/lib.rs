@@ -20,6 +20,6 @@ pub mod probe_map;
 pub mod rpc;
 pub mod start_map;
 pub mod store;
-pub mod task;
 pub mod supervisor;
+pub mod task;
 pub mod tripwire;

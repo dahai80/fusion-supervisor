@@ -2769,7 +2769,9 @@ fn spawn_backup_task(
                 .with_event_sink(make_event_sink(store.clone()));
             // The dump itself is a blocking spawn — cancel is cooperative only: honored
             // at completion, a mid-dump cancel cannot abort the running process.
-            let res = runner.run(now_ts, &store, &mut alerter, Some(&task_id)).await;
+            let res = runner
+                .run(now_ts, &store, &mut alerter, Some(&task_id))
+                .await;
             let status = if cancel.is_cancelled() {
                 crate::task::TaskStatus::Canceled
             } else {
@@ -5908,7 +5910,9 @@ mod tests {
         core.runners[0].state = runner::State::Healthy;
         // rollout: grace=5, prewarm_timeout=10 (operation-task subsystem: rollout_via over SharedCore)
         let shared: SharedCore = Arc::new(tokio::sync::Mutex::new(core));
-        rollout_via(&shared, "fusion-mlx", 1000, 5, 10).await.unwrap();
+        rollout_via(&shared, "fusion-mlx", 1000, 5, 10)
+            .await
+            .unwrap();
         {
             let c = shared.lock().await;
             assert!(

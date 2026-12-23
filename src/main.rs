@@ -654,7 +654,9 @@ async fn cli_task(cfg: Config, cmd: TaskCmd) -> anyhow::Result<()> {
                         r.get("operate").and_then(|v| v.as_str()).unwrap_or("?"),
                         r.get("resource").and_then(|v| v.as_str()).unwrap_or("?"),
                         r.get("status").and_then(|v| v.as_str()).unwrap_or("?"),
-                        r.get("current_step").and_then(|v| v.as_str()).unwrap_or("-"),
+                        r.get("current_step")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("-"),
                         r.get("updated_at").and_then(|v| v.as_i64()).unwrap_or(0),
                     ));
                 }

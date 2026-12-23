@@ -80,9 +80,9 @@ pub fn parse_method(s: &str) -> Option<Method> {
         "lease.release" => Some(Method::LeaseRelease),
         "lease.state" => Some(Method::LeaseState),
         "lease.revoke" => Some(Method::LeaseRevoke),
-            "task.list" => Some(Method::TaskList),
-            "task.status" => Some(Method::TaskStatus),
-            "task.cancel" => Some(Method::TaskCancel),
+        "task.list" => Some(Method::TaskList),
+        "task.status" => Some(Method::TaskStatus),
+        "task.cancel" => Some(Method::TaskCancel),
         _ => None,
     }
 }

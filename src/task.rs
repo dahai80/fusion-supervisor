@@ -127,20 +127,36 @@ mod tests {
     #[test]
     fn test_find_executing_by_resource_finds_only_executing() {
         let s = open_store();
-        s.create_task(&sample_row("t-exec", "fusion-gateway", TaskStatus::Executing)).unwrap();
-        s.create_task(&sample_row("t-fail", "fusion-gateway", TaskStatus::Failed)).unwrap();
-        s.create_task(&sample_row("t-other", "fusion-identity", TaskStatus::Executing)).unwrap();
+        s.create_task(&sample_row(
+            "t-exec",
+            "fusion-gateway",
+            TaskStatus::Executing,
+        ))
+        .unwrap();
+        s.create_task(&sample_row("t-fail", "fusion-gateway", TaskStatus::Failed))
+            .unwrap();
+        s.create_task(&sample_row(
+            "t-other",
+            "fusion-identity",
+            TaskStatus::Executing,
+        ))
+        .unwrap();
         let hit = s.find_executing_by_resource("fusion-gateway").unwrap();
         assert!(hit.is_some());
         assert_eq!(hit.unwrap().id, "t-exec");
         // resource with no executing row → None
-        assert!(s.find_executing_by_resource("fusion-mlx").unwrap().is_none());
+        assert!(
+            s.find_executing_by_resource("fusion-mlx")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
     fn test_update_task_cas_status_transition() {
         let s = open_store();
-        s.create_task(&sample_row("t-cas", "fusion-gateway", TaskStatus::Pending)).unwrap();
+        s.create_task(&sample_row("t-cas", "fusion-gateway", TaskStatus::Pending))
+            .unwrap();
         // Pending → Executing succeeds, and current_step lands
         s.update_task("t-cas", |r| {
             r.status = TaskStatus::Executing;
@@ -167,13 +183,22 @@ mod tests {
         let res = s.update_task("t-cas", |r| {
             r.status = TaskStatus::Executing;
         });
-        assert!(res.is_err(), "update from terminal Success must be rejected");
+        assert!(
+            res.is_err(),
+            "update from terminal Success must be rejected"
+        );
     }
 
     #[test]
     fn test_task_status_serde_snake_case() {
-        assert_eq!(serde_json::to_string(&TaskStatus::Executing).unwrap(), "\"executing\"");
-        assert_eq!(serde_json::to_string(&TaskStatus::Canceled).unwrap(), "\"canceled\"");
+        assert_eq!(
+            serde_json::to_string(&TaskStatus::Executing).unwrap(),
+            "\"executing\""
+        );
+        assert_eq!(
+            serde_json::to_string(&TaskStatus::Canceled).unwrap(),
+            "\"canceled\""
+        );
         assert_eq!(TaskStatus::parse("failed"), Some(TaskStatus::Failed));
         assert_eq!(TaskStatus::parse("bogus"), None);
     }
@@ -476,7 +501,11 @@ pub async fn run_task_registered(
     let ended = now_epoch_secs();
     let write = store.update_task(&id, |r| {
         r.status = status;
-        r.error_msg = if message.is_empty() { None } else { Some(message.clone()) };
+        r.error_msg = if message.is_empty() {
+            None
+        } else {
+            Some(message.clone())
+        };
         r.ended_at = Some(ended);
         if status == TaskStatus::Success {
             r.current_step = last_step_name.map(|s| s.to_string());
@@ -608,9 +637,15 @@ mod executor_tests {
         let s = Arc::new(open_store());
         let reg = Arc::new(TaskRegistry::new());
         let id = run_task(
-            s.clone(), reg.clone(), "rollout fusion-gateway", "rollout", "fusion-gateway",
+            s.clone(),
+            reg.clone(),
+            "rollout fusion-gateway",
+            "rollout",
+            "fusion-gateway",
             vec![ok_step("drain"), ok_step("invoke_start")],
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         let row = s.get_task(&id).unwrap().unwrap();
         assert_eq!(row.status, TaskStatus::Success);
         assert_eq!(row.current_step.as_deref(), Some("invoke_start"));
@@ -627,7 +662,11 @@ mod executor_tests {
         let c1 = calls.clone();
         let c2 = calls.clone();
         let id = run_task(
-            s.clone(), reg.clone(), "rollout x", "rollout", "fusion-gateway",
+            s.clone(),
+            reg.clone(),
+            "rollout x",
+            "rollout",
+            "fusion-gateway",
             vec![
                 SubTask::new("step_a", move |_| {
                     let c = c1.clone();
@@ -648,7 +687,9 @@ mod executor_tests {
                 }),
                 ok_step("step_c"),
             ],
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         let row = s.get_task(&id).unwrap().unwrap();
         assert_eq!(row.status, TaskStatus::Failed);
         assert!(row.error_msg.unwrap().contains("step_b"));
@@ -688,7 +729,11 @@ mod executor_tests {
             })
         };
         let id = run_task(
-            s.clone(), reg.clone(), "backup x", "backup", "global",
+            s.clone(),
+            reg.clone(),
+            "backup x",
+            "backup",
+            "global",
             vec![
                 mk("step_a", calls.clone(), false),
                 mk("step_b", calls.clone(), true),
@@ -696,10 +741,15 @@ mod executor_tests {
                     Box::pin(async { Err(anyhow::anyhow!("third fails")) })
                 }),
             ],
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         assert_eq!(s.get_task(&id).unwrap().unwrap().status, TaskStatus::Failed);
         // LIFO order; step_b's failing rollback did not block step_a's.
-        assert_eq!(*calls.lock().unwrap(), vec!["step_a", "step_b", "step_b", "step_a"]);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["step_a", "step_b", "step_b", "step_a"]
+        );
     }
 
     #[tokio::test]
@@ -714,13 +764,27 @@ mod executor_tests {
         reg.register(&id, cancel.clone());
         let now = now_epoch_secs();
         s.create_task(&OperationTaskRow {
-            id: id.clone(), name: "t".into(), operate: "rollout".into(),
-            resource: "svc".into(), status: TaskStatus::Executing,
-            current_step: None, error_msg: None, log_file: None, resource_id: None,
-            created_at: now, updated_at: now, ended_at: None,
-        }).unwrap();
+            id: id.clone(),
+            name: "t".into(),
+            operate: "rollout".into(),
+            resource: "svc".into(),
+            status: TaskStatus::Executing,
+            current_step: None,
+            error_msg: None,
+            log_file: None,
+            resource_id: None,
+            created_at: now,
+            updated_at: now,
+            ended_at: None,
+        })
+        .unwrap();
         let id2 = run_task_registered(
-            s.clone(), reg.clone(), &id, "t", "rollout", "svc",
+            s.clone(),
+            reg.clone(),
+            &id,
+            "t",
+            "rollout",
+            "svc",
             vec![
                 SubTask::new("fires_cancel", move |ctx: TaskContext| {
                     let r = r1.clone();
@@ -739,9 +803,11 @@ mod executor_tests {
                             Ok(())
                         })
                     })
-                }
+                },
             ],
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         assert_eq!(id2, id);
         let row = s.get_task(&id).unwrap().unwrap();
         assert_eq!(row.status, TaskStatus::Canceled);
@@ -755,7 +821,11 @@ mod executor_tests {
         let attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let a1 = attempts.clone();
         let id = run_task(
-            s.clone(), reg.clone(), "b", "backup", "global",
+            s.clone(),
+            reg.clone(),
+            "b",
+            "backup",
+            "global",
             vec![
                 SubTask::new("flaky", move |_| {
                     let a = a1.clone();
@@ -770,8 +840,13 @@ mod executor_tests {
                 })
                 .with_retry(2),
             ],
-        ).await.unwrap();
-        assert_eq!(s.get_task(&id).unwrap().unwrap().status, TaskStatus::Success);
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s.get_task(&id).unwrap().unwrap().status,
+            TaskStatus::Success
+        );
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
@@ -785,7 +860,12 @@ mod executor_tests {
         let id = new_task_id();
         reg.register(&id, CancellationToken::new());
         let res = run_task_registered(
-            s.clone(), reg.clone(), &id, "t", "rollout", "svc",
+            s.clone(),
+            reg.clone(),
+            &id,
+            "t",
+            "rollout",
+            "svc",
             vec![SubTask::new("step", |_| Box::pin(async { Ok(()) }))],
         )
         .await;
@@ -811,7 +891,10 @@ mod executor_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(n, 1, "partial unique index on (resource) where executing must exist");
+        assert_eq!(
+            n, 1,
+            "partial unique index on (resource) where executing must exist"
+        );
     }
 
     #[tokio::test]
@@ -822,7 +905,11 @@ mod executor_tests {
         let started = Arc::new(tokio::sync::Notify::new());
         let n1 = started.clone();
         let holder = run_task(
-            s.clone(), reg.clone(), "hold a", "rollout", "svc-a",
+            s.clone(),
+            reg.clone(),
+            "hold a",
+            "rollout",
+            "svc-a",
             vec![SubTask::new("sleep", move |_| {
                 let n = n1.clone();
                 Box::pin(async move {
@@ -835,8 +922,13 @@ mod executor_tests {
         let h = tokio::spawn(holder);
         started.notified().await;
         // Same resource is rejected while the row is Executing.
-        let err = begin_task_exclusive(&s, "rollout", "svc-a").await.unwrap_err();
-        assert!(err.to_string().contains("TaskIsExecutingFor(svc-a)"), "{err}");
+        let err = begin_task_exclusive(&s, "rollout", "svc-a")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("TaskIsExecutingFor(svc-a)"),
+            "{err}"
+        );
         // A different resource goes through and lands an Executing row.
         let other = begin_task_exclusive(&s, "rollout", "svc-b").await.unwrap();
         assert_eq!(

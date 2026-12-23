@@ -199,7 +199,10 @@ impl HistoryStore {
     // write-modify cycles run inside one transaction so the CAS read and write
     // are atomic against other daemon threads.
 
-    fn row_from_task(&self, row: &rusqlite::Row) -> rusqlite::Result<crate::task::OperationTaskRow> {
+    fn row_from_task(
+        &self,
+        row: &rusqlite::Row,
+    ) -> rusqlite::Result<crate::task::OperationTaskRow> {
         let status_str: String = row.get(4)?;
         Ok(crate::task::OperationTaskRow {
             id: row.get(0)?,
