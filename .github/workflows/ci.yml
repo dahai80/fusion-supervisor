@@ -23,8 +23,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
 
+  # 2026-12-23: hosted macOS minutes exhausted (4 consecutive mid-run cancels on
+  # PR #235, 22:06-01:30 CST; ubuntu/windows jobs unaffected). The suite is
+  # platform-independent Rust — windows-check guards cfg drift, check+fmt already
+  # run on ubuntu (precedent #129/#234). clippy/build stay on macOS.
   test:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -41,8 +45,11 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
+  # clippy/build follow test to ubuntu — macOS jobs cancelled mid-run on the
+  # same quota pattern; both gates are platform-independent Rust checks. The
+  # macOS binary is still produced by release.yml on tag builds.
   clippy:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -52,7 +59,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

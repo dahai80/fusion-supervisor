@@ -12,6 +12,7 @@ import {
     type MutationMethod,
     type ServiceStatus,
     fetchStatus,
+    fetchTaskStatus,
     mutate,
 } from "../api";
 import { useT } from "../i18n";
@@ -85,7 +86,32 @@ export function ServicesPage() {
     const runOp = async (op: PendingOp) => {
         setBusy(true);
         try {
-            await mutate(op.method, op.service);
+            const result = await mutate(op.method, op.service);
+            // Rollout-as-task: the RPC returns {"ok":true,"task_id"} and runs
+            // detached — poll the task row to terminal so the operator sees the
+            // real outcome (Failed/Canceled surface in the error banner), not
+            // just the acceptance.
+            const taskId =
+                op.method === "rollout" && typeof result.task_id === "string"
+                    ? result.task_id
+                    : null;
+            if (taskId) {
+                // ~30 min cap; 2s poll, mirroring the CLI rollout poller.
+                let lastStep = "";
+                for (let i = 0; i < 900; i++) {
+                    const row = await fetchTaskStatus(taskId);
+                    if (row.current_step && row.current_step !== lastStep) {
+                        lastStep = row.current_step;
+                    }
+                    if (row.status === "success") break;
+                    if (row.status === "failed" || row.status === "canceled") {
+                        throw new Error(
+                            `rollout ${row.status}: ${row.error_msg ?? "(no error detail)"}`,
+                        );
+                    }
+                    await new Promise((r) => setTimeout(r, 2000));
+                }
+            }
         } catch (e) {
             console.error("[supervisor-web] mutation fail:", e);
             setError(e instanceof Error ? e.message : String(e));

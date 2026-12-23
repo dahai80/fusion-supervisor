@@ -8,7 +8,7 @@ use fusion_supervisor::rpc::client::RpcClient;
 use fusion_supervisor::rpc::schema::RpcRequest;
 use fusion_supervisor::supervisor;
 use fusion_supervisor::supervisor::SupervisorCore;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 #[derive(Parser)]
@@ -60,6 +60,27 @@ enum Commands {
     Lease {
         #[command(subcommand)]
         cmd: LeaseCmd,
+    },
+    /// Inspect or cancel persisted operation tasks (rollout, backup)
+    Task {
+        #[command(subcommand)]
+        cmd: TaskCmd,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum TaskCmd {
+    /// List the last 20 operation tasks (newest first)
+    List,
+    /// Show one operation task as JSON
+    Status {
+        /// Task id (from rollout/backup acceptance or `task list`)
+        task_id: String,
+    },
+    /// Request cooperative cancel of a running task
+    Cancel {
+        /// Task id to cancel
+        task_id: String,
     },
 }
 
@@ -122,11 +143,12 @@ async fn main() -> anyhow::Result<()> {
             Some(s) => cli_call_param(cfg, "drain", s).await,
             None => cli_call(cfg, "drain").await,
         },
-        Some(Commands::Rollout { service }) => cli_call_param(cfg, "rollout", service).await,
+        Some(Commands::Rollout { service }) => cli_rollout(cfg, service).await,
         Some(Commands::Backup) => cli_call(cfg, "backup").await,
         Some(Commands::Shutdown) => cli_call(cfg, "shutdown").await,
         Some(Commands::Tripwire) => run_tripwire(cfg).await,
         Some(Commands::Lease { cmd }) => cli_lease(cfg, cmd).await,
+        Some(Commands::Task { cmd }) => cli_task(cfg, cmd).await,
     }
 }
 
@@ -600,6 +622,148 @@ async fn cli_lease(cfg: Config, cmd: LeaseCmd) -> anyhow::Result<()> {
     Ok(())
 }
 
+// Operation-task subsystem: task list/status/cancel CLI over the task.* RPC face.
+async fn cli_task(cfg: Config, cmd: TaskCmd) -> anyhow::Result<()> {
+    let (method, params) = match &cmd {
+        TaskCmd::List => ("task.list", serde_json::json!({})),
+        TaskCmd::Status { task_id } => ("task.status", serde_json::json!({"task_id": task_id})),
+        TaskCmd::Cancel { task_id } => ("task.cancel", serde_json::json!({"task_id": task_id})),
+    };
+    let mut client = connect_client(&cfg).await?;
+    let req = RpcRequest {
+        jsonrpc: "2.0".into(),
+        method: method.into(),
+        params,
+        id: 1,
+    };
+    let resp = client.call(req).await?;
+    if let Some(err) = resp.error {
+        cli::print_error(&err.message);
+        std::process::exit(1);
+    }
+    match cmd {
+        // task list renders a small table; the rest print JSON.
+        TaskCmd::List => {
+            let rows = resp.result.unwrap_or(json!([]));
+            let mut out = String::from("ID | OPERATE | RESOURCE | STATUS | STEP | UPDATED\n");
+            if let Some(arr) = rows.as_array() {
+                for r in arr {
+                    out.push_str(&format!(
+                        "{} | {} | {} | {} | {} | {}\n",
+                        r.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
+                        r.get("operate").and_then(|v| v.as_str()).unwrap_or("?"),
+                        r.get("resource").and_then(|v| v.as_str()).unwrap_or("?"),
+                        r.get("status").and_then(|v| v.as_str()).unwrap_or("?"),
+                        r.get("current_step")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("-"),
+                        r.get("updated_at").and_then(|v| v.as_i64()).unwrap_or(0),
+                    ));
+                }
+            }
+            cli::print_ok(out.trim_end());
+        }
+        _ => {
+            let body = resp
+                .result
+                .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                .unwrap_or_else(|| "ok".into());
+            cli::print_ok(&body);
+        }
+    }
+    Ok(())
+}
+
+// Returns Some((ok, message)) when a task row reached a terminal state, None
+// while still pending/executing (the poll loop keeps waiting).
+fn rollout_row_terminal(row: &Value) -> Option<(bool, String)> {
+    let status = row.get("status").and_then(|v| v.as_str())?;
+    match status {
+        "success" => Some((true, "rollout completed".into())),
+        "failed" | "canceled" => {
+            let err = row
+                .get("error_msg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("(no error detail)");
+            Some((false, format!("rollout {status}: {err}")))
+        }
+        _ => None,
+    }
+}
+
+// `fusion-sv rollout <svc>`: the RPC returns a task_id immediately (operation-task
+// subsystem); poll task.status to terminal so shell/CI callers see the real outcome
+// (exit 1 on Failed/Canceled). Falls back to printing the raw result for older daemons.
+async fn cli_rollout(cfg: Config, service: String) -> anyhow::Result<()> {
+    let mut client = connect_client(&cfg).await?;
+    let req = RpcRequest {
+        jsonrpc: "2.0".into(),
+        method: "rollout".into(),
+        params: serde_json::json!({"service": service, "origin": cli_origin()}),
+        id: 1,
+    };
+    let resp = client.call(req).await?;
+    if let Some(err) = resp.error {
+        cli::print_error(&err.message);
+        std::process::exit(1);
+    }
+    let result = resp.result.unwrap_or(json!({}));
+    let task_id = result
+        .get("task_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let Some(task_id) = task_id else {
+        // Older daemon: synchronous result, print as-is.
+        cli::print_ok(&result.to_string());
+        return Ok(());
+    };
+    cli::print_ok(&format!("rollout accepted, task {task_id}"));
+    // ~30 min cap (drain grace + start + prewarm worst case); 2s poll.
+    let mut last_step = String::new();
+    for _ in 0..450 {
+        let req = RpcRequest {
+            jsonrpc: "2.0".into(),
+            method: "task.status".into(),
+            params: serde_json::json!({"task_id": task_id}),
+            id: 2,
+        };
+        let resp = client.call(req).await?;
+        match resp.result {
+            Some(row) => {
+                if let Some(step) = row
+                    .get("current_step")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty() && *s != last_step)
+                {
+                    tracing::info!(step = %step, "rollout step");
+                    last_step = step.to_string();
+                }
+                if let Some((ok, msg)) = rollout_row_terminal(&row) {
+                    if ok {
+                        cli::print_ok(&msg);
+                        return Ok(());
+                    }
+                    cli::print_error(&msg);
+                    std::process::exit(1);
+                }
+            }
+            None => {
+                let msg = resp
+                    .error
+                    .map(|e| e.message)
+                    .unwrap_or_else(|| "empty task.status response".into());
+                cli::print_error(&msg);
+                std::process::exit(1);
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+    cli::print_error(&format!(
+        "rollout poll timed out; check `fusion-sv task status {task_id}`"
+    ));
+    std::process::exit(1);
+}
+
 async fn cli_call_param(cfg: Config, method: &str, service: String) -> anyhow::Result<()> {
     let mut client = connect_client(&cfg).await?;
     let req = RpcRequest {
@@ -722,5 +886,40 @@ mod daemon_lock_tests {
             "release then reacquire should succeed"
         );
         unsafe { std::env::remove_var("FUSION_SV_LOCK_PATH") };
+    }
+}
+
+#[cfg(test)]
+mod rollout_cli_tests {
+    use super::*;
+
+    #[test]
+    fn test_rollout_row_terminal_success() {
+        let row = json!({"status": "success", "error_msg": null});
+        assert_eq!(
+            rollout_row_terminal(&row),
+            Some((true, "rollout completed".into()))
+        );
+    }
+
+    #[test]
+    fn test_rollout_row_terminal_failed_carries_error() {
+        let row = json!({"status": "failed", "error_msg": "prewarm timeout"});
+        assert_eq!(
+            rollout_row_terminal(&row),
+            Some((false, "rollout failed: prewarm timeout".into()))
+        );
+        let row = json!({"status": "canceled", "error_msg": null});
+        assert_eq!(
+            rollout_row_terminal(&row),
+            Some((false, "rollout canceled: (no error detail)".into()))
+        );
+    }
+
+    #[test]
+    fn test_rollout_row_in_flight_returns_none() {
+        assert_eq!(rollout_row_terminal(&json!({"status": "executing"})), None);
+        assert_eq!(rollout_row_terminal(&json!({"status": "pending"})), None);
+        assert_eq!(rollout_row_terminal(&json!({})), None);
     }
 }
