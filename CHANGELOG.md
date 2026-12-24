@@ -20,6 +20,28 @@ Format follows Keep a Changelog; entries cite the issue or commit that
 carried the change. Version in `Cargo.toml` is the single source of truth
 for the current version.
 
+## v0.1.109
+
+### Added
+- #235: operation-task subsystem — DB-persisted task rows in history.db,
+  `TaskRegistry` with cancellation, subtask chains with retry/timeout and
+  LIFO rollback; rollout runs as a task (`rollout` RPC returns `task_id`
+  immediately; `task.status` / `task.cancel` / `task.list` RPC methods).
+- #235: CLI `fusion-sv rollout` and the web console Services page now poll
+  the task to a terminal state instead of returning after acceptance.
+
+### Fixed
+- #235: executor panic no longer leaves a task row stuck in Executing
+  (spawn guard marks the row Failed and releases the registry slot).
+- #235: canceling mid-step now rolls back the interrupted step in addition
+  to completed steps, and emits a `RolloutCanceled` alert on cancel.
+- #235: silence `unused-mut` in lease manager init on non-macOS targets.
+
+### Changed
+- #235: CI test/clippy/build jobs moved to Ubuntu — hosted macOS minutes
+  exhausted (repeated mid-run cancels); windows-check still guards cfg
+  drift, release builds stay on tag-triggered release.yml.
+
 ## v0.1.108
 
 ### Changed

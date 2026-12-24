@@ -43,7 +43,7 @@ fusion-sv restart <svc>   # restart one native service (resets Failed state)
 fusion-sv logs <svc>      # tail last 50 lines (compose container logs OR native start.sh log)
 fusion-sv ping            # ping the daemon (alive check, prints pong)
 fusion-sv drain [svc]     # drain traffic from one service or all (zero-downtime prep) — issue #9
-fusion-sv rollout <svc>   # zero-downtime rollout: drain→stop→start→prewarm — issue #9 (runs as a persisted operation task, returns a task id immediately)
+fusion-sv rollout <svc>   # zero-downtime rollout: drain→stop→start→prewarm — issue #9 (runs as a persisted operation task, returns a task id immediately; the CLI polls the task to a terminal state, ~30min cap)
 fusion-sv backup          # one-shot backup: Postgres (pg_dumpall→gzip) + Qdrant snapshot → NAS — issue #10 (tracked as an operation task)
 fusion-sv task list       # last 20 operation tasks (id, operate, resource, status, current step)
 fusion-sv task status <id>  # one operation task as JSON (status, current_step, error_msg)

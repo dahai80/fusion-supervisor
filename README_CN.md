@@ -43,7 +43,7 @@ fusion-sv restart <svc>   # restart one native service (resets Failed state)
 fusion-sv logs <svc>      # tail last 50 lines (compose container logs OR native start.sh log)
 fusion-sv ping            # ping the daemon (alive check, prints pong)
 fusion-sv drain [svc]     # drain traffic from one service or all (zero-downtime prep) — issue #9
-fusion-sv rollout <svc>   # zero-downtime rollout: drain→stop→start→prewarm — issue #9
+fusion-sv rollout <svc>   # zero-downtime rollout: drain→stop→start→prewarm — issue #9 (以持久化操作任务执行，立即返回任务 id；CLI 轮询到终态，上限约 30 分钟)
 fusion-sv backup          # one-shot backup: Postgres (pg_dumpall→gzip) + Qdrant snapshot → NAS — issue #10
 fusion-sv shutdown        # gracefully shut down the daemon over the UDS socket — issue #20
 ```
