@@ -52,17 +52,30 @@ pub struct StartJob {
     pub port: u16,
 }
 
+// issue #236: outcome of a start exec. TimedOut carries the still-running attempt's
+// JoinHandle — the caller retains ownership instead of abandoning the child (a model
+// load that outlives start_timeout_sec must never be abandoned to retry on top of it).
+pub enum StartAttempt {
+    Done(Result<()>),
+    TimedOut(tokio::task::JoinHandle<Result<()>>),
+}
+
 impl StartJob {
     // Runs outside the lock — same semantics as the old inline exec (sync closure + timeout wrapper).
-    pub async fn run(&self) -> Result<()> {
+    // Awaited through &mut so the JoinHandle survives the timeout and can be retained (issue #236).
+    pub async fn run(self) -> StartAttempt {
         let start_fn = self.start_fn.clone();
         let svc = self.service.clone();
         let verb = self.verb;
         let env = self.env.clone();
         let timeout = self.timeout;
-        let cmd = tokio::task::spawn_blocking(move || start_fn(&svc, verb, &env));
-        match tokio::time::timeout(std::time::Duration::from_secs(timeout), cmd).await {
-            Ok(joined) => joined.map_err(|e| anyhow::anyhow!("start task join failed: {e}"))?,
+        let mut cmd = tokio::task::spawn_blocking(move || start_fn(&svc, verb, &env));
+        let raced = tokio::time::timeout(std::time::Duration::from_secs(timeout), &mut cmd).await;
+        match raced {
+            Ok(joined) => StartAttempt::Done(match joined {
+                Ok(r) => r,
+                Err(e) => Err(anyhow::anyhow!("start task join failed: {e}")),
+            }),
             Err(_) => {
                 // issue #227: foreground start.sh (exec's the server, never returns) hits this
                 // timeout while the server is already listening. Probe BEFORE declaring failure:
@@ -76,11 +89,22 @@ impl StartJob {
                         svc = %self.service,
                         "start script still foreground at timeout but service is healthy — adopting (issue #227)"
                     );
-                    return Ok(());
+                    return StartAttempt::Done(Ok(()));
                 }
-                tracing::warn!(svc = %self.service, verb, "exec timeout {timeout}s");
-                anyhow::bail!("{verb} timeout {timeout}s")
+                tracing::warn!(svc = %self.service, verb, "exec timeout {timeout}s, attempt retained (issue #236)");
+                StartAttempt::TimedOut(cmd)
             }
+        }
+    }
+
+    // Result-shaped wrapper for flows that treat a timeout as a plain failure
+    // (stop/restart verbs — no abandonment hazard there, the child is being torn down).
+    pub async fn run_result(self) -> Result<()> {
+        let verb = self.verb;
+        let timeout = self.timeout;
+        match self.run().await {
+            StartAttempt::Done(res) => res,
+            StartAttempt::TimedOut(_) => anyhow::bail!("{} timeout {}s", verb, timeout),
         }
     }
 }
@@ -178,6 +202,13 @@ pub struct SupervisorCore {
     // one exec runs outside the core lock; entries expire after start_timeout + slack so a
     // caller that dies between prepare and finish cannot block the service forever.
     start_in_flight: std::collections::HashMap<String, u64>,
+    // issue #236: timed-out start attempts still running off-lock (svc → JoinHandle).
+    // Ownership is retained — the tick reaper applies the real result once the attempt
+    // exits; a live entry blocks any new start for the service regardless of TTL.
+    pending_starts: std::collections::HashMap<String, tokio::task::JoinHandle<Result<()>>>,
+    // issue #236 defense-in-depth: free-memory sampler for the start admission gate. macOS
+    // production wires lease::macos_memory_sample; None (tests, non-macOS) passes open.
+    mem_sampler: Option<crate::lease::MemorySampleFn>,
 }
 
 // ---- Rollout as operation-task subtasks (operation-task subsystem) ----
@@ -444,6 +475,18 @@ impl SupervisorCore {
             drift_latched: std::collections::HashMap::new(),
             dash: crate::dashboard::DashHub::new(),
             start_in_flight: std::collections::HashMap::new(),
+            pending_starts: std::collections::HashMap::new(),
+            // issue #236: production admission gate samples real free memory on macOS
+            mem_sampler: {
+                #[cfg(target_os = "macos")]
+                {
+                    Some(Arc::new(crate::lease::macos_memory_sample))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    None
+                }
+            },
         })
     }
 
@@ -544,6 +587,9 @@ impl SupervisorCore {
             drift_latched: std::collections::HashMap::new(),
             dash: crate::dashboard::DashHub::new(),
             start_in_flight: std::collections::HashMap::new(),
+            pending_starts: std::collections::HashMap::new(),
+            // tests: no sampler — the admission gate passes open unless a test injects one
+            mem_sampler: None,
         }
     }
 
@@ -689,6 +735,18 @@ impl SupervisorCore {
                     }
                     continue;
                 }
+                // issue #236 defense-in-depth: refuse the spawn when free memory is below the
+                // floor. Same semantics as the dep gate — the resource is not ready, that is
+                // not a crash; the operator (or a later up) retries when memory frees.
+                if self.admission_block(&d.name).is_some() {
+                    if let Some(r) = self.runners.iter_mut().find(|r| r.def.name == d.name) {
+                        r.mark_stopped();
+                    }
+                    continue;
+                }
+                // issue #236: fleet starts reserve the same in-flight slot as single-service
+                // up — a concurrent manual `up <svc>` during a fleet wave must not double-launch.
+                self.start_in_flight.insert(d.name.clone(), now_unix());
                 let sem = sem.clone();
                 let start_fn = self.start_fn.clone();
                 let probe_fn = self.probe_fn.clone();
@@ -705,7 +763,7 @@ impl SupervisorCore {
                     let spec = crate::probe_map::probe_spec_for(&d.name, d.port);
                     if matches!((probe_fn)(&spec), ProbeResult::Healthy { .. }) {
                         tracing::info!(svc = %d.name, "skip start (already up)");
-                        return (d.name, true, Ok(()), false);
+                        return (d.name, true, StartAttempt::Done(Ok(())), false);
                     }
                     // Two env injection classes, both fail-closed on parse error (neither gated on
                     // the compose switch):
@@ -718,7 +776,7 @@ impl SupervisorCore {
                             Ok(m) => env_overrides.extend(m),
                             Err(e) => {
                                 tracing::error!(svc = %d.name, err = %e, "shell env parse failed, fail-closed refusing to start");
-                                return (d.name, false, Err(e), false);
+                                return (d.name, false, StartAttempt::Done(Err(e)), false);
                             }
                         }
                     }
@@ -727,7 +785,7 @@ impl SupervisorCore {
                             Ok(m) => env_overrides.extend(m),
                             Err(e) => {
                                 tracing::error!(svc = %d.name, err = %e, "env injection parse failed, fail-closed refusing to start");
-                                return (d.name, false, Err(e), false);
+                                return (d.name, false, StartAttempt::Done(Err(e)), false);
                             }
                         }
                     }
@@ -741,20 +799,23 @@ impl SupervisorCore {
                     // foreground script left a running server — adopt it, never kill/retry it.
                     let exec_svc = d.name.clone();
                     let exec_env = env_overrides.clone();
-                    let cmd = tokio::task::spawn_blocking(move || {
+                    let mut cmd = tokio::task::spawn_blocking(move || {
                         (start_fn)(&exec_svc, "start", &exec_env)
                     });
-                    match tokio::time::timeout(std::time::Duration::from_secs(timeout), cmd).await {
+                    // issue #236: await through &mut so the JoinHandle survives the timeout —
+                    // a still-loading attempt is returned to the caller as retained ownership,
+                    // never abandoned for an immediate retry on top of it.
+                    let raced =
+                        tokio::time::timeout(std::time::Duration::from_secs(timeout), &mut cmd)
+                            .await;
+                    match raced {
                         Ok(join) => match join {
-                            Ok(Ok(())) => (d.name, false, Ok(()), false),
-                            Ok(Err(e)) => {
-                                tracing::warn!(svc = %d.name, err = %e, "start fail");
-                                (d.name, false, Err(e), true)
-                            }
+                            Ok(Ok(())) => (d.name, false, StartAttempt::Done(Ok(())), false),
+                            Ok(Err(e)) => (d.name, false, StartAttempt::Done(Err(e)), true),
                             Err(e) => {
                                 let err = anyhow::anyhow!("start exec join failed: {e}");
                                 tracing::warn!(svc = %d.name, err = %err, "start exec join failed");
-                                (d.name, false, Err(err), true)
+                                (d.name, false, StartAttempt::Done(Err(err)), true)
                             }
                         },
                         Err(_) => {
@@ -762,20 +823,20 @@ impl SupervisorCore {
                             if matches!((probe_fn)(&spec), ProbeResult::Healthy { .. })
                             {
                                 tracing::info!(svc = %d.name, "start script still foreground at timeout but service is healthy — adopting (issue #227)");
-                                return (d.name, false, Ok(()), false);
+                                return (d.name, false, StartAttempt::Done(Ok(())), false);
                             }
-                            let e = anyhow::anyhow!("start timeout {timeout}s");
-                            tracing::warn!(svc = %d.name, "start timeout {timeout}s");
-                            (d.name, false, Err(e), true)
+                            tracing::warn!(svc = %d.name, "start timeout {timeout}s, attempt retained (issue #236)");
+                            (d.name, false, StartAttempt::TimedOut(cmd), false)
                         }
                     }
                 }));
             }
             for h in handles {
-                if let Ok((name, skipped_healthy, start_res, retryable)) = h.await
+                if let Ok((name, skipped_healthy, attempt, retryable)) = h.await
                     && let Some(r) = self.runners.iter_mut().find(|r| r.def.name == name)
                 {
                     if skipped_healthy {
+                        self.start_in_flight.remove(&name);
                         // Adopt already-healthy: reset the full counter set (same semantics as runner #124 recovery) —
                         // flipping only the state without resetting would leave Failed runners / ones with circuit
                         // counts carrying stale crash windows, tripping the cap again at the next outage
@@ -785,30 +846,42 @@ impl SupervisorCore {
                         r.start_retry = false;
                         r.start_fail_streak = 0;
                         r.policy.reset();
-                    } else if start_res.is_ok() {
-                        r.state = runner::State::Starting;
-                        // issue #126: on successful start, record the boot grace deadline
-                        r.set_boot_grace(now_unix());
                     } else {
-                        let detail = start_res
-                            .err()
-                            .map(|e| e.to_string())
-                            .unwrap_or_else(|| "start failed".into());
-                        if retryable {
-                            // issue #90: start failures enter the tick backoff-retry flow (missing deps are common),
-                            // no longer directly marked terminal Failed — previously gateway/
-                            // identity waited forever for a human when PG was not up at boot. exit-78
-                            // config-fatal is still marked Failed inside mark_start_failed (no retry can fix it).
-                            tracing::error!(svc = %name, %detail, "up_native: start failed, retry scheduled");
-                            let now_ts = now_unix();
-                            let retry = r.mark_start_failed(&detail, now_ts);
-                            if retry {
-                                tracing::info!(svc = %name, "start-fail retry scheduled");
+                        match attempt {
+                            StartAttempt::Done(Ok(())) => {
+                                self.start_in_flight.remove(&name);
+                                r.state = runner::State::Starting;
+                                // issue #126: on successful start, record the boot grace deadline
+                                r.set_boot_grace(now_unix());
                             }
-                        } else {
-                            // env fail-closed = config problem, retry cannot self-heal, stays terminal Failed
-                            tracing::error!(svc = %name, %detail, "up_native: env parse failed, marked Failed (config problem)");
-                            r.state = runner::State::Failed;
+                            StartAttempt::TimedOut(handle) => {
+                                // issue #236: retain ownership — the attempt keeps loading; the
+                                // reaper applies the real result when it exits. No retry while
+                                // the child is alive (a retry here double-loaded memory-heavy
+                                // services and contributed to the 2026-12-24 kernel panics).
+                                self.pending_starts.insert(name.clone(), handle);
+                                r.state = runner::State::Starting;
+                            }
+                            StartAttempt::Done(Err(e)) => {
+                                self.start_in_flight.remove(&name);
+                                let detail = e.to_string();
+                                if retryable {
+                                    // issue #90: start failures enter the tick backoff-retry flow (missing deps are common),
+                                    // no longer directly marked terminal Failed — previously gateway/
+                                    // identity waited forever for a human when PG was not up at boot. exit-78
+                                    // config-fatal is still marked Failed inside mark_start_failed (no retry can fix it).
+                                    tracing::error!(svc = %name, %detail, "up_native: start failed, retry scheduled");
+                                    let now_ts = now_unix();
+                                    let retry = r.mark_start_failed(&detail, now_ts);
+                                    if retry {
+                                        tracing::info!(svc = %name, "start-fail retry scheduled");
+                                    }
+                                } else {
+                                    // env fail-closed = config problem, retry cannot self-heal, stays terminal Failed
+                                    tracing::error!(svc = %name, %detail, "up_native: env parse failed, marked Failed (config problem)");
+                                    r.state = runner::State::Failed;
+                                }
+                            }
                         }
                     }
                 }
@@ -894,10 +967,15 @@ impl SupervisorCore {
     pub async fn up_one(&mut self, name: &str) -> Result<()> {
         match self.prepare_up_one(name).await? {
             None => Ok(()),
-            Some(job) => {
-                let res = job.run().await;
-                self.finish_up_one(name, res).await
-            }
+            Some(job) => match job.run().await {
+                StartAttempt::Done(res) => self.finish_up_one(name, res).await,
+                StartAttempt::TimedOut(handle) => {
+                    // issue #236: retain ownership — the attempt keeps loading; the reaper
+                    // applies the real result when it exits. No retry, no second start.
+                    self.retain_timed_out_start(name, handle);
+                    Ok(())
+                }
+            },
         }
     }
 
@@ -909,12 +987,28 @@ impl SupervisorCore {
             .find(|r| r.def.name == name)
             .map(|r| r.def.clone())
             .ok_or_else(|| anyhow::anyhow!("unknown service: {name}"))?;
+        // issue #236: apply the real results of finished timed-out attempts first — the slot
+        // they hold clears as a side effect, and a fresh start sees the applied state.
+        self.reap_finished_starts().await;
         // issue #223: reserve the single in-flight start slot before releasing the lock —
         // a second `up` while one start exec is running off-lock must not launch another
         // script (prod 2026-12-16: three overlapping `up fusion-mlx` each ran start.sh start).
-        // Entries expire after start_timeout + 60s slack so a caller that dies between
-        // prepare and finish cannot block the service forever.
+        // issue #236: a retained timed-out attempt (live JoinHandle) blocks unconditionally —
+        // the child is still loading; a second start on top of it caused the 2026-12-24
+        // double-instance memory outage. Only entries with NO live attempt (caller died
+        // between prepare and finish) expire after start_timeout + 60s slack (#223).
         if let Some(ts) = self.start_in_flight.get(&d.name) {
+            let attempt_live = self
+                .pending_starts
+                .get(&d.name)
+                .map(|h| !h.is_finished())
+                .unwrap_or(false);
+            if attempt_live {
+                anyhow::bail!(
+                    "start already in flight: {} (a previous attempt is still running, issue #236)",
+                    d.name
+                );
+            }
             let ttl = self.cfg.start_timeout_sec.saturating_add(60);
             if now_unix().saturating_sub(*ts) < ttl {
                 anyhow::bail!(
@@ -945,6 +1039,10 @@ impl SupervisorCore {
             }
             tracing::info!(svc = %d.name, "skip start (already up)");
             return Ok(None);
+        }
+        // issue #236 defense-in-depth: refuse the spawn when free memory is below the floor
+        if let Some(reason) = self.admission_block(&d.name) {
+            anyhow::bail!("{reason}");
         }
         // env injection: shell registration + sidecar connection, neither gated on the compose
         // switch (issue #78: inject even when off by default, otherwise cowork silently runs SQLite), both fail-closed
@@ -991,6 +1089,75 @@ impl SupervisorCore {
     pub async fn finish_up_one(&mut self, name: &str, res: Result<()>) -> Result<()> {
         // issue #223: release the in-flight slot first — the start is no longer running off-lock
         self.start_in_flight.remove(name);
+        self.apply_start_result(name, res).await
+    }
+
+    // issue #236: retain ownership of a timed-out start attempt. The JoinHandle moves into
+    // pending_starts; the in-flight slot stays occupied until the reaper observes the exit.
+    pub fn retain_timed_out_start(
+        &mut self,
+        name: &str,
+        handle: tokio::task::JoinHandle<Result<()>>,
+    ) {
+        tracing::warn!(
+            svc = %name,
+            "start attempt retained after timeout — no retry and no second start until it exits (issue #236)"
+        );
+        self.pending_starts.insert(name.to_string(), handle);
+    }
+
+    // issue #236 defense-in-depth: refuse to spawn a new service process when free memory is
+    // below the configured floor. Disabled (floor 0) or without a sampler → pass open. A sampler
+    // error (None) also passes open — a broken sampler must not brick all starts. The refusal is
+    // a transient resource condition, so callers treat it as retryable.
+    fn admission_block(&self, name: &str) -> Option<String> {
+        let floor = self.cfg.start_free_mem_floor_pct;
+        if floor == 0 {
+            return None;
+        }
+        let sampler = self.mem_sampler.as_ref()?;
+        let (avail, total) = sampler()?;
+        if total == 0 {
+            return None;
+        }
+        let free_pct = (avail.saturating_mul(100) / total) as u32;
+        if free_pct >= floor {
+            return None;
+        }
+        let reason = format!(
+            "memory admission gate: free memory {free_pct}% is below the configured floor {floor}% (issue #236)"
+        );
+        tracing::warn!(svc = %name, free_pct, floor, "start refused by the memory admission gate");
+        Some(reason)
+    }
+
+    // issue #236: apply the real results of timed-out start attempts that have exited.
+    // Called under the core lock from the tick and from prepare_up_one; awaiting a
+    // finished JoinHandle returns immediately, so the lock hold is bounded.
+    pub async fn reap_finished_starts(&mut self) {
+        let live: Vec<String> = self.pending_starts.keys().cloned().collect();
+        for name in live {
+            let finished = self
+                .pending_starts
+                .get(&name)
+                .map(|h| h.is_finished())
+                .unwrap_or(false);
+            if !finished {
+                continue;
+            }
+            let handle = self.pending_starts.remove(&name).unwrap();
+            self.start_in_flight.remove(&name);
+            let res = match handle.await {
+                Ok(r) => r,
+                Err(e) => Err(anyhow::anyhow!("start task join failed: {e}")),
+            };
+            tracing::info!(svc = %name, "retained start attempt exited, applying result (issue #236)");
+            let _ = self.apply_start_result(&name, res).await;
+        }
+    }
+
+    // Shared state-machine application for start results (finish path + issue #236 reaper).
+    async fn apply_start_result(&mut self, name: &str, res: Result<()>) -> Result<()> {
         let r = self
             .runners
             .iter_mut()
@@ -1011,7 +1178,9 @@ impl SupervisorCore {
                     r.start_fail_streak = 0;
                     return Ok(());
                 }
-                r.state = runner::State::Starting;
+                if !matches!(r.state, runner::State::Healthy) {
+                    r.state = runner::State::Starting;
+                }
                 // On successful start clear leftover restart schedule / circuit counters — without
                 // clearing, a restart_after left by a prior start-fail/crash flow would
                 // bypass backoff and restart immediately at the next outage
@@ -1040,7 +1209,7 @@ impl SupervisorCore {
 
     pub async fn down_one(&mut self, name: &str) -> Result<()> {
         let job = self.prepare_down_one(name).await?;
-        let res = job.run().await;
+        let res = job.run_result().await;
         self.finish_down_one(name, res).await
     }
 
@@ -1170,11 +1339,11 @@ impl SupervisorCore {
     pub async fn restart_one(&mut self, name: &str) -> Result<(Option<u32>, Option<u32>)> {
         let (old_pid, stop_job, _script_restart) = self.prepare_restart(name).await?;
         let res = if let Some(stop_job) = stop_job {
-            let stop_res = stop_job.run().await;
+            let stop_res = stop_job.run_result().await;
             let jobs = self.restart_after_stop(name, stop_res).await?;
             let mut res = Ok(());
-            for job in &jobs {
-                if let Err(e) = job.run().await {
+            for job in jobs {
+                if let Err(e) = job.run_result().await {
                     res = Err(e);
                     break;
                 }
@@ -1190,8 +1359,8 @@ impl SupervisorCore {
             tracing::info!(svc = %name, "restart: script owns the restart verb, single invocation (no supervisor stop)");
             let jobs = self.build_restart_jobs(name, "restart").await?;
             let mut res = Ok(());
-            for job in &jobs {
-                if let Err(e) = job.run().await {
+            for job in jobs {
+                if let Err(e) = job.run_result().await {
                     res = Err(e);
                     break;
                 }
@@ -1561,6 +1730,9 @@ impl SupervisorCore {
         // (measured 2026-11-11: after wake from sleep 10+ services timed out, /api/v1/status unresponsive 5s+).
         // The concurrent pre-run brings a full round down to ~max(2s); under the lock only the state machine advances.
         self.preflight_probes().await;
+        // issue #236: apply the real results of finished timed-out start attempts (retained
+        // ownership) — awaiting a finished JoinHandle is immediate, lock hold bounded.
+        self.reap_finished_starts().await;
         for r in &mut self.runners {
             if let Err(e) = r.tick(now_ts, &self.store, &mut self.alerter).await {
                 tracing::warn!(svc = %r.def.name, err = %e, "tick fail (continuing to the next)");
@@ -3686,6 +3858,67 @@ mod tests {
         );
     }
 
+    // issue #236 defense-in-depth: the memory admission gate refuses to spawn a new service
+    // process when free memory is below the configured floor (a second concurrent model load
+    // contributed to the 2026-12-24 kernel panics). Disabled (floor 0) or without a sampler the
+    // gate passes open; a refusal happens before any exec and is retryable.
+    #[tokio::test]
+    async fn test_issue236_memory_admission_gate_refuses_low_free_memory() {
+        let _ck = crate::env_map::tests::EnvGuard::set("FUSION_CLIENT_KEY", "ck-236m");
+        let mut cfg = fake_cfg();
+        cfg.start_free_mem_floor_pct = 50;
+        let mut core = SupervisorCore::new_with_fns(
+            vec![def("fusion-mlx", Layer::Core, 11434)],
+            cfg,
+            |_| ProbeResult::Unhealthy {
+                reason: crate::probe::UnhealthyReason::ConnectionRefused,
+            },
+            |_, _, _| Ok(()),
+        );
+        // no sampler → pass open (non-macOS builds, disabled gate)
+        let job = core.prepare_up_one("fusion-mlx").await.unwrap().unwrap();
+        core.finish_up_one("fusion-mlx", Ok(())).await.unwrap();
+        drop(job);
+
+        // sampler below the floor → refused before any exec, state untouched
+        core.mem_sampler = Some(Arc::new(|| Some((10, 100))));
+        let err = match core.prepare_up_one("fusion-mlx").await {
+            Ok(_) => panic!("low free memory must refuse the start (issue #236)"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("free memory"), "{err}");
+        assert!(
+            matches!(core.runners[0].state, runner::State::Starting),
+            "a gate refusal must not touch the runner state"
+        );
+
+        // sampler above the floor → allowed again (transient condition, self-heals)
+        core.mem_sampler = Some(Arc::new(|| Some((60, 100))));
+        assert!(
+            core.prepare_up_one("fusion-mlx").await.unwrap().is_some(),
+            "start above the free-memory floor must be allowed"
+        );
+    }
+
+    // issue #236: floor 0 (default) keeps the gate off even with a sampler installed.
+    #[tokio::test]
+    async fn test_issue236_memory_admission_gate_disabled_by_default() {
+        let _ck = crate::env_map::tests::EnvGuard::set("FUSION_CLIENT_KEY", "ck-236n");
+        let mut core = SupervisorCore::new_with_fns(
+            vec![def("fusion-mlx", Layer::Core, 11434)],
+            fake_cfg(),
+            |_| ProbeResult::Unhealthy {
+                reason: crate::probe::UnhealthyReason::ConnectionRefused,
+            },
+            |_, _, _| Ok(()),
+        );
+        core.mem_sampler = Some(Arc::new(|| Some((1, 100))));
+        assert!(
+            core.prepare_up_one("fusion-mlx").await.unwrap().is_some(),
+            "floor 0 (default) must keep the admission gate off"
+        );
+    }
+
     // issue #223: a genuine down racing an in-flight start must keep the operator's Stopped intent —
     // the later start result must not silently override the down.
     #[tokio::test]
@@ -3753,6 +3986,183 @@ mod tests {
             core.runners[0].restart_after.is_none() && !core.runners[0].start_retry,
             "no retry may be scheduled for an operator-stopped service"
         );
+    }
+
+    // issue #236: a timed-out start keeps ownership of the still-running attempt — a second
+    // up must be rejected even after the old TTL window, and the slot clears only when the
+    // attempt actually exits (no double start of a memory-heavy service).
+    #[tokio::test]
+    async fn test_issue236_timed_out_start_blocks_new_start_despite_ttl() {
+        let _ck = crate::env_map::tests::EnvGuard::set("FUSION_CLIENT_KEY", "ck-236a");
+        let (started_tx, _started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let rr = release_rx.clone();
+        let mut core = SupervisorCore::new_with_fns(
+            vec![def("fusion-mlx", Layer::Core, 11434)],
+            fake_cfg(),
+            |_| ProbeResult::Unhealthy {
+                reason: crate::probe::UnhealthyReason::ConnectionRefused,
+            },
+            move |_svc, _verb, _env| {
+                let _ = started_tx.send(());
+                let _ = rr.lock().unwrap().recv();
+                Ok(())
+            },
+        );
+        let mut job = core.prepare_up_one("fusion-mlx").await.unwrap().unwrap();
+        job.timeout = 1;
+        match job.run().await {
+            StartAttempt::TimedOut(h) => core.retain_timed_out_start("fusion-mlx", h),
+            StartAttempt::Done(_) => panic!("expected the start attempt to time out"),
+        }
+        // Simulate TTL expiry of the in-flight entry: the live attempt still blocks a new start.
+        core.start_in_flight
+            .insert("fusion-mlx".to_string(), now_unix().saturating_sub(100_000));
+        let second = core.prepare_up_one("fusion-mlx").await;
+        assert!(
+            second.is_err(),
+            "a live timed-out attempt must block a second start (issue #236)"
+        );
+        let _ = release_tx.send(());
+        for _ in 0..100 {
+            core.reap_finished_starts().await;
+            if !core.start_in_flight.contains_key("fusion-mlx") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            !core.start_in_flight.contains_key("fusion-mlx"),
+            "reaper clears the in-flight slot once the attempt exits"
+        );
+        let third = core.prepare_up_one("fusion-mlx").await;
+        assert!(
+            third.is_ok(),
+            "after the attempt exited a new start is allowed again"
+        );
+    }
+
+    // issue #236: no retry is scheduled while a timed-out attempt is still alive; the real
+    // failure applies (start-fail backoff) only when the reaper observes the attempt exit.
+    #[tokio::test]
+    async fn test_issue236_reaped_start_failure_applies_after_exit() {
+        let _ck = crate::env_map::tests::EnvGuard::set("FUSION_CLIENT_KEY", "ck-236b");
+        let (started_tx, _started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let rr = release_rx.clone();
+        let mut core = SupervisorCore::new_with_fns(
+            vec![def("fusion-mlx", Layer::Core, 11434)],
+            fake_cfg(),
+            |_| ProbeResult::Unhealthy {
+                reason: crate::probe::UnhealthyReason::ConnectionRefused,
+            },
+            move |_svc, _verb, _env| {
+                let _ = started_tx.send(());
+                let _ = rr.lock().unwrap().recv();
+                Err(anyhow::anyhow!("boom"))
+            },
+        );
+        let mut job = core.prepare_up_one("fusion-mlx").await.unwrap().unwrap();
+        job.timeout = 1;
+        match job.run().await {
+            StartAttempt::TimedOut(h) => core.retain_timed_out_start("fusion-mlx", h),
+            StartAttempt::Done(_) => panic!("expected the start attempt to time out"),
+        }
+        {
+            let r = &core.runners[0];
+            assert!(matches!(r.state, runner::State::Starting));
+            assert!(!r.start_retry, "no retry while the attempt is alive");
+            assert!(
+                r.restart_after.is_none(),
+                "no restart scheduled while alive"
+            );
+        }
+        let _ = release_tx.send(());
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        core.reap_finished_starts().await;
+        {
+            let r = &core.runners[0];
+            assert!(
+                r.start_retry,
+                "failure applies only after the attempt exits"
+            );
+            assert!(r.restart_after.is_some(), "backoff scheduled after exit");
+        }
+        assert!(!core.start_in_flight.contains_key("fusion-mlx"));
+    }
+
+    // issue #236: fleet up — a timed-out start retains ownership (state stays Starting,
+    // no start-fail retry scheduled, in-flight slot kept), a concurrent manual up is
+    // rejected, and the reaper applies the real result once the attempt exits.
+    #[tokio::test(start_paused = true)]
+    async fn test_issue236_fleet_up_timeout_retains_ownership() {
+        let _ck = crate::env_map::tests::EnvGuard::set("FUSION_CLIENT_KEY", "ck-236c");
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let rr = release_rx.clone();
+        let mut core = SupervisorCore::new_with_fns(
+            vec![def("fusion-mlx", Layer::Core, 11434)],
+            fake_cfg(),
+            |_| ProbeResult::Unhealthy {
+                reason: crate::probe::UnhealthyReason::ConnectionRefused,
+            },
+            move |_svc, verb, _env| {
+                if verb == "start" {
+                    let _ = started_tx.send(());
+                    let _ = rr.lock().unwrap().recv();
+                }
+                Ok(())
+            },
+        );
+
+        core.runners[0].def.repo_dir = "test-no-such-repo-236".into();
+        let core = Arc::new(tokio::sync::Mutex::new(core));
+        let up = {
+            let c = core.clone();
+            tokio::spawn(async move { c.lock().await.up_all().await })
+        };
+        let started = tokio::task::spawn_blocking(move || started_rx.recv());
+        started.await.unwrap().unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        up.await.unwrap().unwrap();
+        {
+            let mut c = core.lock().await;
+            {
+                let r = &c.runners[0];
+                assert!(matches!(r.state, runner::State::Starting));
+                assert!(
+                    !r.start_retry,
+                    "fleet timeout must not schedule a retry while the attempt is alive"
+                );
+                assert!(r.restart_after.is_none());
+            }
+            assert!(
+                c.start_in_flight.contains_key("fusion-mlx"),
+                "fleet timeout keeps the in-flight slot (issue #236)"
+            );
+            let second = c.prepare_up_one("fusion-mlx").await;
+            assert!(
+                second.is_err(),
+                "manual up during a retained fleet start must be rejected"
+            );
+        }
+        let _ = release_tx.send(());
+        for _ in 0..100 {
+            core.lock().await.reap_finished_starts().await;
+            let done = !core.lock().await.start_in_flight.contains_key("fusion-mlx");
+            if done {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let c = core.lock().await;
+        assert!(!c.start_in_flight.contains_key("fusion-mlx"));
+        assert!(matches!(c.runners[0].state, runner::State::Starting));
     }
 
     // issue #223: a stale in-flight entry (caller died between prepare and finish) expires
@@ -6905,13 +7315,15 @@ mod tests {
             .expect("start closure should begin")
             .unwrap()
             .unwrap();
-        let err = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        let attempt = tokio::time::timeout(std::time::Duration::from_secs(5), run)
             .await
             .expect("job should return at its timeout")
-            .unwrap()
-            .unwrap_err();
+            .unwrap();
         let _ = release_tx.send(());
-        assert!(err.to_string().contains("timeout"), "{err}");
+        assert!(
+            matches!(attempt, StartAttempt::TimedOut(_)),
+            "unadoptable timeout must retain the attempt (issue #236)"
+        );
         let seen = seen.lock().unwrap();
         assert!(
             seen.iter().any(|kind| matches!(kind, ProbeKind::Uds))

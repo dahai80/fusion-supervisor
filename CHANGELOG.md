@@ -42,6 +42,23 @@ for the current version.
   exhausted (repeated mid-run cancels); windows-check still guards cfg
   drift, release builds stay on tag-triggered release.yml.
 
+### Fixed
+- #236: a start that outlives `start_timeout_sec` (model loads take minutes)
+  is no longer abandoned. The exec handle is retained and blocks any new
+  start for that service — retry, manual `up`, or a fleet wave — until the
+  attempt actually exits; the reaper applies its real result afterward.
+  Previously the timeout detached the running child, cleared the in-flight
+  slot, and let a retry double-load a memory-heavy service (two concurrent
+  Qwen3-8B+LoRA loads caused two kernel panics on 2026-12-24).
+- #236: new config `start_free_mem_floor_pct` (default 0 = disabled) — the
+  memory admission gate refuses to spawn a new service process when free
+  memory (macOS sampler; other platforms pass open) is below the configured
+  percent of total. A refusal is treated like a not-ready dependency: the
+  start is skipped/retryable, never counted as a crash.
+- #236: single-service `up`/`down`/`restart` and their HTTP counterparts use
+  a stricter timeout contract — a timed-out restart/stop attempt is a plain
+  error instead of an abandoned background exec.
+
 ## v0.1.108
 
 ### Changed
