@@ -54,6 +54,11 @@ pub struct Config {
     // process group is SIGKILLed at the deadline and the run fails closed. 0 = disabled. Default 1800.
     #[serde(default = "default_dump_timeout_sec")]
     pub dump_timeout_sec: u64,
+    // issue #236 defense-in-depth: refuse to spawn a new service process when free memory is
+    // below this percent of total (macOS sampler; other platforms have no sampler and pass open).
+    // Guards against a second concurrent model load (2026-12-24 kernel panics). 0 = disabled.
+    #[serde(default)]
+    pub start_free_mem_floor_pct: u32,
     // issue #37: history.db health-history/event retention days. The daemon periodically sweeps expired rows.
     #[serde(default = "default_history_retention_days")]
     pub history_retention_days: u32,
@@ -526,6 +531,7 @@ impl Default for Config {
             backup_retention: 7,
             backup_weekly_retention: 0,
             dump_timeout_sec: default_dump_timeout_sec(),
+            start_free_mem_floor_pct: 0,
             history_retention_days: 7,
             prune_schedule_sec: 3600,
             log_rotate_max_mb: default_log_rotate_max_mb(),
@@ -645,6 +651,12 @@ impl Config {
         }
         validate_jobs(&cfg.jobs)?;
         validate_deploy_drift(&cfg.deploy_drift)?;
+        // issue #236: an admission floor above 100 can never admit a start — a config typo
+        // would silently stop all service starts; fail-closed at load like the jobs validation.
+        anyhow::ensure!(
+            cfg.start_free_mem_floor_pct <= 100,
+            "start_free_mem_floor_pct must be <= 100"
+        );
         // issue #12: tripwire numeric sanity — a zero window/consecutive would busy-loop or
         // alert on the first sample; fail-closed like the jobs validation.
         anyhow::ensure!(

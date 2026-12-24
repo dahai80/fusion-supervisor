@@ -87,6 +87,8 @@ the de-facto global scope (no uuid dependency — minimal-dep stance, cf. issue 
 
 **Client read-timeout guidance for `up`/`down` (issue #195).** A fleet-wide `up` runs layers serially, services within a layer concurrently capped at `max_concurrent_start` (default 4), each service bounded by `start_timeout_sec` (default 30) plus the probe. Worst case is roughly `Σ over layers: ceil(layer_size / 4) × (start_timeout_sec + probe_timeout)` — several minutes for the full 50+ fleet, and `down` similarly. RPC clients (e.g. the fusion-cli `fusion up` facade) must NOT use short read timeouts: a 5s client timeout EAGAIN'd (`os error 35`) while the daemon was still serially starting services. Either use a generous timeout (≥ the formula above) or no read timeout — the UDS call returns only when the whole wave settles; per-service operations (`up <svc>`/`down <svc>`/`restart <svc>`) are single-service bounded and return quickly.
 
+**Timed-out starts retain ownership (issue #236).** When a start exceeds `start_timeout_sec` (slow model loads regularly do), the running attempt is NOT abandoned: the supervisor keeps the exec handle, blocks any new start for that service — a retry, a manual `up <svc>`, or a fleet wave — until the attempt actually exits, and then applies its real result (success adopts the instance; failure enters the normal start-retry backoff). A second concurrent model load previously caused overlapping ~16 GB loads and kernel panics (2026-12-24). As a second layer, the optional `start_free_mem_floor_pct` config (default `0` = disabled) refuses to spawn a new service process when free memory (macOS sampler) is below the configured percent of total; a refusal is treated like a not-ready dependency (skip + WARN), never as a crash.
+
 **FUSION_ROOT (required in practice).** Default start paths resolve as `bash $FUSION_ROOT/<repo>/start.sh`. `FUSION_ROOT` env wins; when unset the daemon falls back to its cwd — so `cd fusion-supervisor && fusion-sv daemon` resolves every default start path relative to the wrong directory and `up` fails closed with "脚本不存在" errors. Start the daemon from the monorepo root instead:
 
 ```bash
@@ -212,6 +214,7 @@ poll_healthy_sec = 15
 poll_unhealthy_sec = 2
 max_concurrent_start = 4
 start_timeout_sec = 30
+start_free_mem_floor_pct = 0   # issue #236: refuse new starts below this % free memory (0 = off)
 restart_window_sec = 300
 restart_max = 5
 backoff_max_sec = 30

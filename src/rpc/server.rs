@@ -212,14 +212,25 @@ async fn dispatch_with_checker(
                         Ok(Some(job)) => job,
                     }
                 };
-                let res = job.run().await;
-                let finish = {
-                    let mut c = core.lock().await;
-                    c.finish_up_one(&svc, res).await
-                };
-                return match finish {
-                    Ok(()) => make_result(json!("ok"), req.id),
-                    Err(e) => make_error(-32000, &e.to_string(), req.id),
+                // issue #236: a timed-out start retains ownership of the still-running
+                // attempt — the caller is told the start is in progress, the reaper applies
+                // the real result when the attempt exits (no retry, no second start).
+                let outcome = job.run().await;
+                return match outcome {
+                    crate::supervisor::StartAttempt::Done(res) => {
+                        let finish = {
+                            let mut c = core.lock().await;
+                            c.finish_up_one(&svc, res).await
+                        };
+                        match finish {
+                            Ok(()) => make_result(json!("ok"), req.id),
+                            Err(e) => make_error(-32000, &e.to_string(), req.id),
+                        }
+                    }
+                    crate::supervisor::StartAttempt::TimedOut(_) => make_result(
+                        json!({"ok": true, "note": "start still running past timeout; supervision retains ownership (issue #236)"}),
+                        req.id,
+                    ),
                 };
             }
             // fleet-wide START-ALL (lock semantics unchanged — explicit whole-fleet operation, with banner)
@@ -277,7 +288,7 @@ async fn dispatch_with_checker(
                         Ok(job) => job,
                     }
                 };
-                let res = job.run().await;
+                let res = job.run_result().await;
                 let finish = {
                     let mut c = core.lock().await;
                     c.finish_down_one(&svc, res).await
@@ -387,7 +398,7 @@ async fn dispatch_with_checker(
             } else {
                 let stop_res = stop_job
                     .expect("stop job present for non-script-restart")
-                    .run()
+                    .run_result()
                     .await;
                 let mut c = core.lock().await;
                 match c.restart_after_stop(&svc, stop_res).await {
@@ -399,8 +410,8 @@ async fn dispatch_with_checker(
                 }
             };
             let mut start_res = Ok(());
-            for job in &jobs {
-                if let Err(e) = job.run().await {
+            for job in jobs {
+                if let Err(e) = job.run_result().await {
                     start_res = Err(e);
                     break;
                 }
