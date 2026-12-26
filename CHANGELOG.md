@@ -20,6 +20,31 @@ Format follows Keep a Changelog; entries cite the issue or commit that
 carried the change. Version in `Cargo.toml` is the single source of truth
 for the current version.
 
+## v0.1.110
+
+### Added
+- #238: **duplex worker DAG** — out-of-registry helper processes (gateway event bus,
+  ASR/VLM/TTS, osagent capture) declared in `[[workers]]` config tables and supervised
+  as a staged startup DAG: `src/workers.rs` (pure orchestration: stage order via Kahn,
+  exit classification, guard-shell command builders), `src/supervisor/worker_runtime.rs`
+  (spawn/readiness/stop primitives + process-level e2e), SupervisorCore integration
+  (three-phase lock discipline, same shape as pending execs).
+- #238: readiness probes are HTTP (2xx body) or UDS (JSON-RPC ping echo) body checks —
+  deliberately no port-open probe; default (empty url) = process-alive only.
+- #238: orphan prevention — workers spawn under a guard shell in their own process group
+  whose parent is the daemon pid (recorded in the pidfile); stop kills the whole group
+  TERM→grace→KILL; the guard shell exits when the supervisor dies.
+- #238: RECYCLE_EXIT contract — guard shell writes the worker exit code to
+  `~/.fusion-sv/pids/worker-<name>.rc`; the tick classifies Clean/Recycle/Crash. A
+  recycle exit restarts the worker fresh WITHOUT cascading to dependents (short delay,
+  `WorkerRecycled` info event); crashes back off, alert `WorkerCrashed`, 10 crashes in
+  the window mark the worker failed (manual `worker up` required).
+- #238: memory lease admission — workers with `memory_limit_mb > 0` acquire leases at
+  admission when `[lease]` is enabled; a denial releases the whole batch and the DAG
+  does not start (fail-closed).
+- #238: RPC `worker.list` / `worker.up` / `worker.down` (HTTP mirror automatic) and CLI
+  `fusion-sv worker list|up [NAME]|down NAME`.
+
 ## v0.1.109
 
 ### Added

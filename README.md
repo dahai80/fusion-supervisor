@@ -48,6 +48,9 @@ fusion-sv backup          # one-shot backup: Postgres (pg_dumpall→gzip) + Qdra
 fusion-sv task list       # last 20 operation tasks (id, operate, resource, status, current step)
 fusion-sv task status <id>  # one operation task as JSON (status, current_step, error_msg)
 fusion-sv task cancel <id>  # request cooperative cancel of a running task
+fusion-sv worker list      # duplex worker DAG states (issue #238)
+fusion-sv worker up [NAME]   # stage-start one worker (+deps) or the whole DAG
+fusion-sv worker down NAME   # stop one worker, release its memory lease
 fusion-sv shutdown        # gracefully shut down the daemon over the UDS socket — issue #20
 ```
 
@@ -83,6 +86,60 @@ block future operations on the same resource forever.
 **Task IDs.** `task-<hex nanos>-<hex counter>` — wall-clock nanos plus a process-lifetime atomic
 counter. Unique within a daemon, monotonic; the single-daemon-per-host flock makes the daemon scope
 the de-facto global scope (no uuid dependency — minimal-dep stance, cf. issue #137).
+
+## Duplex worker DAG (issue #238)
+
+Out-of-registry helper processes (gateway event bus, ASR/VLM/TTS engines, osagent capture) are
+declared in `[[workers]]` config tables and supervised as a **staged startup DAG** — separate from
+the 53-service registry fleet:
+
+```toml
+[[workers]]
+name = "asr"
+cmd = "asr-worker"                       # resolved like start_map bins ($FUSION_ROOT/.venv/bin first)
+args = ["--port", "11521"]
+memory_limit_mb = 8192                   # 0 = no budget; >0 acquires a lease when [lease] is enabled
+recycle_exit_code = 42                   # exit 42 = restart fresh WITHOUT cascading to dependents
+
+[[workers]]
+name = "vlm"
+cmd = "vlm-worker"
+depends_on = ["asr"]                     # stage order: deps start first, one stage at a time
+
+[workers.readiness]                      # optional per-worker readiness (NOT port-open)
+kind = "http"
+url = "http://127.0.0.1:11521/healthz"   # 2xx body expected; empty = process-alive only
+```
+
+Semantics:
+
+- **Staged bring-up.** `worker up` starts the transitive dependency closure (or the whole DAG with
+  no argument) one stage at a time; a stage that does not reach readiness within
+  `worker_readiness_timeout_sec` (default 120) stops later stages.
+- **Leases.** Workers with `memory_limit_mb > 0` acquire a memory lease at admission; a denial
+  releases everything already acquired for the batch and the DAG does not start (fail-closed).
+- **Orphan prevention.** Workers are spawned under a guard shell (own process group) whose parent
+  is the daemon pid — recorded in the pidfile; the stop path kills the whole group
+  TERM→grace→KILL. If the supervisor dies, the guard shell exits and takes the worker with it.
+- **RECYCLE_EXIT.** The guard shell writes the worker's exit code to a sidecar
+  (`~/.fusion-sv/pids/worker-<name>.rc`); the tick classifies `Clean`/`Recycle`/`Crash`. A recycle
+  exit schedules a fresh restart with a short delay and does NOT touch dependents; a crash emits a
+  `WorkerCrashed` alert with backoff; 10 crashes within the window marks the worker `failed`
+  (manual `worker up <name>` required).
+- **Readiness is a body check.** HTTP (2xx) or UDS (JSON-RPC ping echo) — deliberately no
+  port-open probe, so a wedged listener is never reported ready.
+
+CLI and RPC:
+
+```bash
+fusion-sv worker list          # states (idle/starting/ready/restarting/stopped/failed), pid, restarts
+fusion-sv worker up [NAME]     # stage-start one worker + deps, or the whole DAG
+fusion-sv worker down NAME     # stop one worker, release its memory lease
+```
+
+RPC methods `worker.list` / `worker.up` / `worker.down` (HTTP mirror: `POST /api/v1/worker/up` etc.).
+Worker deaths and recycles are detected every tick — the same daemon tick that supervises the
+registry fleet; no separate process.
 
 
 **Client read-timeout guidance for `up`/`down` (issue #195).** A fleet-wide `up` runs layers serially, services within a layer concurrently capped at `max_concurrent_start` (default 4), each service bounded by `start_timeout_sec` (default 30) plus the probe. Worst case is roughly `Σ over layers: ceil(layer_size / 4) × (start_timeout_sec + probe_timeout)` — several minutes for the full 50+ fleet, and `down` similarly. RPC clients (e.g. the fusion-cli `fusion up` facade) must NOT use short read timeouts: a 5s client timeout EAGAIN'd (`os error 35`) while the daemon was still serially starting services. Either use a generous timeout (≥ the formula above) or no read timeout — the UDS call returns only when the whole wave settles; per-service operations (`up <svc>`/`down <svc>`/`restart <svc>`) are single-service bounded and return quickly.
