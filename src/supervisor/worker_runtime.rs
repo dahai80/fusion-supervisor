@@ -278,7 +278,7 @@ pub fn worker_pid_alive(name: &str) -> bool {
         return false;
     };
     match body.trim().parse::<i32>() {
-        Ok(pid) => unsafe { libc::kill(pid, 0) == 0 },
+        Ok(pid) => super::runner::process_alive(pid),
         Err(_) => false,
     }
 }
