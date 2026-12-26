@@ -1003,6 +1003,7 @@ mod tests {
         assert_eq!(cfg.workers[0].name, "asr");
     }
 
+    #[test]
     fn test_partial_config_file_uses_defaults() {
         let path = std::env::temp_dir().join("fusion-sv-config-partial-test.toml");
         std::fs::write(&path, "auto_up_on_start = true\n").unwrap();

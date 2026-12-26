@@ -66,6 +66,27 @@ enum Commands {
         #[command(subcommand)]
         cmd: TaskCmd,
     },
+    /// Duplex worker DAG face (issue #238) — staged bring-up of out-of-registry workers
+    Worker {
+        #[command(subcommand)]
+        cmd: WorkerCmd,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum WorkerCmd {
+    /// Show worker states (name/state/pid/restarts/memory budget)
+    List,
+    /// Stage-start one worker + its transitive deps, or the whole DAG if none given
+    Up {
+        /// Worker name (optional — omit to start the full DAG)
+        name: Option<String>,
+    },
+    /// Stop one worker and release its memory lease
+    Down {
+        /// Worker name (required)
+        name: String,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -149,6 +170,7 @@ async fn main() -> anyhow::Result<()> {
         Some(Commands::Tripwire) => run_tripwire(cfg).await,
         Some(Commands::Lease { cmd }) => cli_lease(cfg, cmd).await,
         Some(Commands::Task { cmd }) => cli_task(cfg, cmd).await,
+        Some(Commands::Worker { cmd }) => cli_worker(cfg, cmd).await,
     }
 }
 
@@ -380,9 +402,12 @@ async fn run_daemon(cfg: Config) -> anyhow::Result<()> {
                     c.check_leases(now.saturating_mul(1000)).await;
                     // issue #200: drift targets collected under the lock (sync); fetches run outside it
                     let drift = c.collect_drift_targets();
-                    (c.collect_pending_execs(), drift)
+                    // issue #238: worker deaths detected + due restarts collected under the lock;
+                    // spawns + readiness run outside it (same discipline as pending execs)
+                    let wjobs = c.collect_worker_jobs(now).await;
+                    (c.collect_pending_execs(), drift, wjobs)
                 };
-                let (execs, drift) = collected;
+                let (execs, drift, wjobs) = collected;
                 if !execs.is_empty() {
                     let results = SupervisorCore::run_pending_execs(execs).await;
                     let mut c = core_inner.lock().await;
@@ -394,6 +419,13 @@ async fn run_daemon(cfg: Config) -> anyhow::Result<()> {
                     let results = SupervisorCore::run_drift_fetches(drift).await;
                     let mut c = core_inner.lock().await;
                     c.finish_drift_checks(results, now).await;
+                }
+                // issue #238: due-restart worker spawns + readiness polls run outside
+                // the core lock; settle re-applies states under it
+                if !wjobs.is_empty() {
+                    let results = SupervisorCore::run_worker_jobs(wjobs).await;
+                    let mut c = core_inner.lock().await;
+                    c.finish_worker_starts(results, now);
                 }
                 // issue #168: log size rotation check (outside the lock — pays the copy cost only at
                 // the threshold, otherwise just a metadata stat; check_paths logs a WARN per failing
@@ -658,6 +690,65 @@ async fn cli_task(cfg: Config, cmd: TaskCmd) -> anyhow::Result<()> {
                             .and_then(|v| v.as_str())
                             .unwrap_or("-"),
                         r.get("updated_at").and_then(|v| v.as_i64()).unwrap_or(0),
+                    ));
+                }
+            }
+            cli::print_ok(out.trim_end());
+        }
+        _ => {
+            let body = resp
+                .result
+                .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+                .unwrap_or_else(|| "ok".into());
+            cli::print_ok(&body);
+        }
+    }
+    Ok(())
+}
+
+// issue #238: duplex worker DAG CLI — thin UDS client over the worker.* RPC face.
+async fn cli_worker(cfg: Config, cmd: WorkerCmd) -> anyhow::Result<()> {
+    let (method, params) = match &cmd {
+        WorkerCmd::List => ("worker.list", serde_json::json!({})),
+        WorkerCmd::Up { name } => (
+            "worker.up",
+            serde_json::json!({"service": name, "origin": cli_origin()}),
+        ),
+        WorkerCmd::Down { name } => (
+            "worker.down",
+            serde_json::json!({"service": name, "origin": cli_origin()}),
+        ),
+    };
+    let mut client = connect_client(&cfg).await?;
+    let req = RpcRequest {
+        jsonrpc: "2.0".into(),
+        method: method.into(),
+        params,
+        id: 1,
+    };
+    let resp = client.call(req).await?;
+    if let Some(err) = resp.error {
+        cli::print_error(&err.message);
+        std::process::exit(1);
+    }
+    match cmd {
+        WorkerCmd::List => {
+            let rows = resp.result.unwrap_or(json!([]));
+            let mut out = String::from("NAME | STATE | PID | RESTARTS | MEM_MB\n");
+            if let Some(arr) = rows.as_array() {
+                for r in arr {
+                    out.push_str(&format!(
+                        "{} | {} | {} | {} | {}\n",
+                        r.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+                        r.get("state").and_then(|v| v.as_str()).unwrap_or("?"),
+                        r.get("pid")
+                            .and_then(|v| v.as_u64())
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        r.get("restart_count").and_then(|v| v.as_u64()).unwrap_or(0),
+                        r.get("memory_limit_mb")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
                     ));
                 }
             }

@@ -2819,7 +2819,6 @@ pub async fn up_workers(
             Ok(results)
         }
         Err(e) => {
-            let mut c = core.lock().await;
             // Stage failed: whatever was spawned stays Starting until the tick's
             // death detection settles it; release nothing yet (processes may run).
             tracing::error!(err = %e, "worker DAG bring-up failed");

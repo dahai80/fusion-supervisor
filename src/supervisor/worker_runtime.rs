@@ -166,7 +166,7 @@ impl WorkerSup {
             }
             let code = read_rc(&w.name);
             let exit = classify_exit(code.unwrap_or(-1), w.recycle_exit_code);
-            let decision = on_worker_dead(run, exit.clone(), now_ts);
+            let decision = on_worker_dead(run, exit, now_ts);
             tracing::info!(
                 worker = %w.name,
                 exit_code = code.unwrap_or(-1),

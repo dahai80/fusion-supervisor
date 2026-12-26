@@ -57,6 +57,10 @@ pub enum Method {
     TaskList,
     TaskStatus,
     TaskCancel,
+    // issue #238: duplex worker DAG face (list / staged bring-up / operator stop)
+    WorkerList,
+    WorkerUp,
+    WorkerDown,
 }
 
 pub fn parse_method(s: &str) -> Option<Method> {
@@ -83,6 +87,9 @@ pub fn parse_method(s: &str) -> Option<Method> {
         "task.list" => Some(Method::TaskList),
         "task.status" => Some(Method::TaskStatus),
         "task.cancel" => Some(Method::TaskCancel),
+        "worker.list" => Some(Method::WorkerList),
+        "worker.up" => Some(Method::WorkerUp),
+        "worker.down" => Some(Method::WorkerDown),
         _ => None,
     }
 }
@@ -148,6 +155,17 @@ mod tests {
             Some(Method::LeaseRevoke)
         ));
         assert!(parse_method("lease.nope").is_none());
+        // issue #238: worker DAG face parsing
+        assert!(matches!(
+            parse_method("worker.list"),
+            Some(Method::WorkerList)
+        ));
+        assert!(matches!(parse_method("WORKER.UP"), Some(Method::WorkerUp)));
+        assert!(matches!(
+            parse_method("worker.down"),
+            Some(Method::WorkerDown)
+        ));
+        assert!(parse_method("worker.nope").is_none());
     }
 
     #[test]
