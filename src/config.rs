@@ -132,6 +132,10 @@ pub struct Config {
     // started in depends_on topological order with HTTP/UDS readiness gating.
     #[serde(default)]
     pub workers: Vec<WorkerConfig>,
+    // issue #238: max seconds to wait for a worker's HTTP/UDS readiness after spawn before the
+    // start is treated as failed (crash path: backoff + retry, capped). Default 120.
+    #[serde(default = "default_worker_readiness_timeout_sec")]
+    pub worker_readiness_timeout_sec: u64,
     // issue #168: daemon log size rotation (copy-truncate).
     // log_rotate_max_mb: rotate a file once it exceeds this many MB; 0 = disabled (default 100).
     // log_rotate_keep: number of backup copies kept <file>.1 .. <file>.N (default 3).
@@ -268,6 +272,10 @@ pub struct WorkerConfig {
 
 fn default_worker_memory_limit_mb() -> u32 {
     0
+}
+
+fn default_worker_readiness_timeout_sec() -> u64 {
+    120
 }
 
 // issue #238: worker readiness probe. HTTP url (2xx body expected) or UDS path
@@ -658,6 +666,7 @@ impl Default for Config {
             startup_grace_secs: default_startup_grace_secs(),
             jobs: Vec::new(),
             workers: Vec::new(),
+            worker_readiness_timeout_sec: default_worker_readiness_timeout_sec(),
             tripwire_enabled: default_tripwire_enabled(),
             tripwire_window_sec: default_tripwire_window_sec(),
             tripwire_threshold_ms: default_tripwire_threshold_ms(),
@@ -981,7 +990,19 @@ mod tests {
 
     // A partial config file (only overrides) should load, remaining fields take defaults —
     // the docs promise "all fields have defaults"; fields without serde defaults used to fail parsing outright.
+    // issue #238: worker readiness timeout defaults to 120s and is overridable
     #[test]
+    fn test_issue238_worker_readiness_timeout_default_and_override() {
+        let cfg: Config = toml::from_str("").expect("empty config parses");
+        assert_eq!(cfg.worker_readiness_timeout_sec, 120);
+        let cfg: Config =
+            toml::from_str("worker_readiness_timeout_sec = 30\n[[workers]]\nname = \"asr\"\ncmd = \"asr-worker\"\n")
+                .expect("override parses");
+        assert_eq!(cfg.worker_readiness_timeout_sec, 30);
+        assert_eq!(cfg.workers.len(), 1);
+        assert_eq!(cfg.workers[0].name, "asr");
+    }
+
     fn test_partial_config_file_uses_defaults() {
         let path = std::env::temp_dir().join("fusion-sv-config-partial-test.toml");
         std::fs::write(&path, "auto_up_on_start = true\n").unwrap();

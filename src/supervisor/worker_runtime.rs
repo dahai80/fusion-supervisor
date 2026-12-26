@@ -5,6 +5,7 @@
 // SupervisorCore (prepare/finish off-lock, same lock discipline as pending
 // execs).
 use anyhow::{Result, bail};
+use std::collections::HashMap;
 
 use crate::config::{WorkerConfig, WorkerReadiness};
 use crate::workers::{WorkerExit, classify_exit, rc_path, worker_start_cmd, worker_stop_cmd};
@@ -14,8 +15,30 @@ pub enum WState {
     Idle,
     Starting,
     Ready,
+    // A restart is scheduled (backoff/recycle window); not re-detected as dead.
+    Restarting,
     Stopped,
     Failed,
+}
+
+pub fn state_label(s: &WState) -> &'static str {
+    match s {
+        WState::Idle => "idle",
+        WState::Starting => "starting",
+        WState::Restarting => "restarting",
+        WState::Ready => "ready",
+        WState::Stopped => "stopped",
+        WState::Failed => "failed",
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WorkerStatusEntry {
+    pub name: String,
+    pub state: String,
+    pub pid: Option<u32>,
+    pub restart_count: u32,
+    pub memory_limit_mb: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -24,6 +47,11 @@ pub struct WorkerRun {
     pub pid: Option<u32>,
     pub restart_count: u32,
     pub restart_after: Option<u64>,
+    // issue #238: memory lease held for the worker slot (acquired at admission).
+    // Held across recycle/crash restarts (same budget, avoids re-admission races);
+    // released on clean exit, operator stop, and crash-cap failure.
+    pub lease_id: Option<String>,
+    pub fencing_token: Option<u64>,
 }
 
 impl Default for WorkerRun {
@@ -33,6 +61,8 @@ impl Default for WorkerRun {
             pid: None,
             restart_count: 0,
             restart_after: None,
+            lease_id: None,
+            fencing_token: None,
         }
     }
 }
@@ -64,6 +94,7 @@ pub fn on_worker_dead(run: &mut WorkerRun, exit: WorkerExit, now_ts: u64) -> Dea
         }
         WorkerExit::Recycle => {
             run.restart_after = Some(now_ts + WORKER_RECYCLE_DELAY_SEC);
+            run.state = WState::Restarting;
             run.pid = None;
             DeadDecision::ScheduleRestart {
                 delay_sec: WORKER_RECYCLE_DELAY_SEC,
@@ -79,6 +110,7 @@ pub fn on_worker_dead(run: &mut WorkerRun, exit: WorkerExit, now_ts: u64) -> Dea
                 return DeadDecision::CapHit;
             }
             run.restart_after = Some(now_ts + WORKER_CRASH_DELAY_SEC);
+            run.state = WState::Restarting;
             DeadDecision::ScheduleRestart {
                 delay_sec: WORKER_CRASH_DELAY_SEC,
                 recycle: false,
@@ -87,13 +119,154 @@ pub fn on_worker_dead(run: &mut WorkerRun, exit: WorkerExit, now_ts: u64) -> Dea
     }
 }
 
+// Tick-side supervision state for the configured worker DAG. Lives on
+// SupervisorCore; alive/rc readers are injected so tests stay deterministic
+// without touching real pidfiles.
+#[derive(Default)]
+pub struct WorkerSup {
+    pub runs: HashMap<String, WorkerRun>,
+}
+
+// One observed worker death: what exited, how it was classified, what the
+// state machine decided. The caller turns this into alerts (Crash →
+// WorkerCrashed, Recycle → WorkerRecycled, CapHit → WorkerCrashed with cap
+// detail).
+pub struct WorkerDeadEvent {
+    pub name: String,
+    pub exit: WorkerExit,
+    pub decision: DeadDecision,
+}
+
+impl WorkerSup {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    // Detect deaths among workers the supervisor believes are running
+    // (Starting/Ready). `alive` is normally worker_pid_alive (pidfile kill -0);
+    // `read_rc` the rc-sidecar reader. A dead worker with no parseable sidecar
+    // counts as Crash (the guard shell writes rc on every orderly exit).
+    pub fn detect_deaths(
+        &mut self,
+        now_ts: u64,
+        workers: &[WorkerConfig],
+        alive: &dyn Fn(&str) -> bool,
+        read_rc: &dyn Fn(&str) -> Option<i32>,
+    ) -> Vec<WorkerDeadEvent> {
+        let mut events = Vec::new();
+        for w in workers {
+            let Some(run) = self.runs.get_mut(&w.name) else {
+                continue;
+            };
+            if !matches!(run.state, WState::Starting | WState::Ready) {
+                continue;
+            }
+            if alive(&w.name) {
+                continue;
+            }
+            let code = read_rc(&w.name);
+            let exit = classify_exit(code.unwrap_or(-1), w.recycle_exit_code);
+            let decision = on_worker_dead(run, exit.clone(), now_ts);
+            tracing::info!(
+                worker = %w.name,
+                exit_code = code.unwrap_or(-1),
+                "worker death detected"
+            );
+            events.push(WorkerDeadEvent {
+                name: w.name.clone(),
+                exit,
+                decision,
+            });
+        }
+        events
+    }
+
+    // Collect workers whose scheduled restart is due (clears restart_after,
+    // flips state to Starting). Failed/Stopped workers never re-collect.
+    pub fn collect_due_restarts(&mut self, now_ts: u64, workers: &[WorkerConfig]) -> Vec<String> {
+        let mut due = Vec::new();
+        for w in workers {
+            let Some(run) = self.runs.get_mut(&w.name) else {
+                continue;
+            };
+            match run.restart_after {
+                Some(at) if at <= now_ts => {
+                    run.restart_after = None;
+                    run.state = WState::Starting;
+                    due.push(w.name.clone());
+                }
+                _ => {}
+            }
+        }
+        if !due.is_empty() {
+            tracing::info!(n = due.len(), "worker restarts due this tick");
+        }
+        due
+    }
+
+    // Settle an off-lock start attempt. Ok → Ready (crash streak resets on any
+    // ready transition); failure → treated as a crash (backoff, cap → Failed).
+    // Returns true when the worker is Ready.
+    pub fn finish_start(&mut self, name: &str, ok: bool, now_ts: u64) -> bool {
+        let Some(run) = self.runs.get_mut(name) else {
+            return false;
+        };
+        if ok {
+            run.state = WState::Ready;
+            run.restart_count = 0;
+            run.restart_after = None;
+            run.pid = read_pidfile_pid(name);
+            tracing::info!(worker = %name, "worker ready");
+            return true;
+        }
+        run.restart_count += 1;
+        if run.restart_count > WORKER_CRASH_CAP {
+            run.state = WState::Failed;
+            run.restart_after = None;
+            tracing::error!(worker = %name, "worker start-fail cap hit, marked Failed");
+            return false;
+        }
+        run.restart_after = Some(now_ts + WORKER_CRASH_DELAY_SEC);
+        false
+    }
+
+    // A spawn was dispatched off-lock (state Starting until the readiness
+    // settle arrives).
+    pub fn mark_started(&mut self, name: &str) {
+        let run = self.runs.entry(name.to_string()).or_default();
+        run.state = WState::Starting;
+        run.restart_after = None;
+    }
+
+    // Readiness confirmed later (worker_up path settles via pidfile pid).
+    pub fn mark_ready(&mut self, name: &str) {
+        let run = self.runs.entry(name.to_string()).or_default();
+        run.state = WState::Ready;
+        run.restart_count = 0;
+        run.restart_after = None;
+        run.pid = read_pidfile_pid(name);
+    }
+
+    // Operator stop (or clean-exit settle): sticky, tick never re-fires it.
+    pub fn mark_stopped(&mut self, name: &str) {
+        let run = self.runs.entry(name.to_string()).or_default();
+        run.state = WState::Stopped;
+        run.restart_after = None;
+        run.pid = None;
+    }
+}
+
+fn read_pidfile_pid(name: &str) -> Option<u32> {
+    let pid_file = crate::start_map::pid_path(&format!("worker-{name}"));
+    std::fs::read_to_string(pid_file).ok()?.trim().parse().ok()
+}
+
 // Read the exit code the guard shell wrote to the rc sidecar (None = missing
 // or unparseable — the daemon died before the shell could record it).
 pub fn read_rc_exit_at(path: &std::path::Path) -> Option<i32> {
     let body = std::fs::read_to_string(path).ok()?;
     body.trim().parse::<i32>().ok()
 }
-
 pub fn read_rc_exit(name: &str) -> Option<i32> {
     read_rc_exit_at(&rc_path(name))
 }
@@ -347,5 +520,146 @@ mod tests {
     fn issue238_read_rc_exit_missing_sidecar_is_none() {
         // No HOME trickery: rc_path for a name that was never started.
         assert_eq!(read_rc_exit("issue238-never-started-worker"), None);
+    }
+
+    // ---- WorkerSup (tick-side supervision state) ----
+
+    fn wcfg(name: &str, recycle: Option<i32>) -> WorkerConfig {
+        WorkerConfig {
+            name: name.to_string(),
+            cmd: "sleep".to_string(),
+            args: vec!["30".to_string()],
+            env: Vec::new(),
+            cwd: None,
+            memory_limit_mb: 0,
+            readiness: WorkerReadiness::default(),
+            depends_on: Vec::new(),
+            recycle_exit_code: recycle,
+        }
+    }
+
+    #[test]
+    fn issue238_detect_death_crash_schedules_restart() {
+        let cfgs = vec![wcfg("asr", None)];
+        let mut sup = WorkerSup::new();
+        sup.mark_started("asr");
+        let alive = |_n: &str| false;
+        let read_rc = |_n: &str| Some(1);
+        let events = sup.detect_deaths(1000, &cfgs, &alive, &read_rc);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].exit, WorkerExit::Crash);
+        assert!(matches!(
+            events[0].decision,
+            DeadDecision::ScheduleRestart { recycle: false, .. }
+        ));
+        assert_eq!(
+            sup.runs["asr"].restart_after,
+            Some(1000 + WORKER_CRASH_DELAY_SEC)
+        );
+    }
+
+    #[test]
+    fn issue238_detect_death_recycle_classified_from_sidecar() {
+        let cfgs = vec![wcfg("vlm", Some(42))];
+        let mut sup = WorkerSup::new();
+        sup.mark_started("vlm");
+        let read_rc = |_n: &str| Some(42);
+        let events = sup.detect_deaths(2000, &cfgs, &|_| false, &read_rc);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].exit, WorkerExit::Recycle);
+    }
+
+    #[test]
+    fn issue238_alive_worker_no_event() {
+        let cfgs = vec![wcfg("asr", None)];
+        let mut sup = WorkerSup::new();
+        sup.mark_started("asr");
+        let events = sup.detect_deaths(1000, &cfgs, &|_| true, &|_| None);
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn issue238_stopped_worker_not_detected() {
+        let cfgs = vec![wcfg("asr", None)];
+        let mut sup = WorkerSup::new();
+        sup.mark_started("asr");
+        sup.mark_stopped("asr");
+        let events = sup.detect_deaths(1000, &cfgs, &|_| false, &|_| Some(0));
+        assert!(events.is_empty(), "clean-stopped workers must not re-fire");
+    }
+
+    #[test]
+    fn issue238_missing_sidecar_counts_as_crash() {
+        let cfgs = vec![wcfg("asr", None)];
+        let mut sup = WorkerSup::new();
+        sup.mark_started("asr");
+        let events = sup.detect_deaths(1000, &cfgs, &|_| false, &|_| None);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].exit, WorkerExit::Crash);
+    }
+
+    #[test]
+    fn issue238_collect_due_restarts_only_due() {
+        let cfgs = vec![wcfg("a", None), wcfg("b", None)];
+        let mut sup = WorkerSup::new();
+        sup.runs.insert(
+            "a".into(),
+            WorkerRun {
+                restart_after: Some(500),
+                ..Default::default()
+            },
+        );
+        sup.runs.insert(
+            "b".into(),
+            WorkerRun {
+                restart_after: Some(1500),
+                ..Default::default()
+            },
+        );
+        let due = sup.collect_due_restarts(1000, &cfgs);
+        assert_eq!(due, vec!["a".to_string()]);
+        assert_eq!(sup.runs["a"].restart_after, None);
+        assert_eq!(sup.runs["a"].state, WState::Starting);
+        assert_eq!(sup.runs["b"].restart_after, Some(1500), "not yet due");
+    }
+
+    #[test]
+    fn issue238_finish_start_ready_resets_crash_count() {
+        let mut sup = WorkerSup::new();
+        sup.mark_started("asr");
+        sup.runs.get_mut("asr").unwrap().restart_count = 4;
+        assert!(sup.finish_start("asr", true, 1000));
+        let r = &sup.runs["asr"];
+        assert_eq!(r.state, WState::Ready);
+        assert_eq!(r.restart_count, 0);
+    }
+
+    #[test]
+    fn issue238_finish_start_failure_backs_off_then_caps() {
+        let cfgs = vec![wcfg("asr", None)];
+        let mut sup = WorkerSup::new();
+        sup.mark_started("asr");
+        assert!(!sup.finish_start("asr", false, 1000));
+        assert_eq!(
+            sup.runs["asr"].restart_after,
+            Some(1000 + WORKER_CRASH_DELAY_SEC)
+        );
+        assert_eq!(sup.runs["asr"].restart_count, 1);
+        // burn to the cap (cap trips when count exceeds WORKER_CRASH_CAP)
+        sup.runs.get_mut("asr").unwrap().restart_count = WORKER_CRASH_CAP;
+        sup.finish_start("asr", false, 2000);
+        assert_eq!(sup.runs["asr"].state, WState::Failed);
+        // failed worker never re-collected
+        assert!(sup.collect_due_restarts(9999, &cfgs).is_empty());
+    }
+
+    #[test]
+    fn issue238_mark_ready_updates_pid_from_pidfile() {
+        // uses the real pidfile path only in shape: no pidfile → pid stays None
+        let mut sup = WorkerSup::new();
+        sup.mark_started("issue238-ghost");
+        sup.mark_ready("issue238-ghost");
+        assert_eq!(sup.runs["issue238-ghost"].state, WState::Ready);
+        assert_eq!(sup.runs["issue238-ghost"].pid, None);
     }
 }

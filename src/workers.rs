@@ -75,7 +75,7 @@ pub fn validate_worker_dag(workers: &[WorkerConfig]) -> Result<()> {
 // code recycles fresh (restart WITHOUT cascading to dependents); zero is a
 // clean exit; any other non-zero exit is a crash. Workers never cascade
 // restarts to dependents at all — that is the crash-domain isolation point.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerExit {
     Clean,
     Recycle,
