@@ -1,5 +1,6 @@
 pub mod policy;
 pub mod runner;
+pub mod worker_runtime;
 
 use crate::alert::Alerter;
 use crate::compose::{ComposeBackend, DockerCompose};
@@ -209,6 +210,8 @@ pub struct SupervisorCore {
     // issue #236 defense-in-depth: free-memory sampler for the start admission gate. macOS
     // production wires lease::macos_memory_sample; None (tests, non-macOS) passes open.
     mem_sampler: Option<crate::lease::MemorySampleFn>,
+    // issue #238: duplex worker DAG supervision state (name → run state machine).
+    pub workers: crate::supervisor::worker_runtime::WorkerSup,
 }
 
 // ---- Rollout as operation-task subtasks (operation-task subsystem) ----
@@ -487,6 +490,8 @@ impl SupervisorCore {
                     None
                 }
             },
+            // issue #238: worker DAG supervision state
+            workers: crate::supervisor::worker_runtime::WorkerSup::new(),
         })
     }
 
@@ -590,6 +595,8 @@ impl SupervisorCore {
             pending_starts: std::collections::HashMap::new(),
             // tests: no sampler — the admission gate passes open unless a test injects one
             mem_sampler: None,
+            // issue #238: worker DAG supervision state
+            workers: crate::supervisor::worker_runtime::WorkerSup::new(),
         }
     }
 
@@ -2546,9 +2553,366 @@ impl SupervisorCore {
     }
 
     // issue #200: deploy_id drift detection, phase 1 (locked, sync) — resolve expected ids
-    // and build fetch targets. HTTP latency happens in run_drift_fetches (outside any lock);
-    // phase 2 (finish_drift_checks) re-applies results under the lock. Called from the daemon
-    // tick_round in the same lock discipline as pending execs.
+    // ---- issue #238: duplex worker DAG supervision ----
+    // Tick side follows the pending-exec three-phase lock discipline: collect under
+    // lock (death detection + alert emission + due-restart scheduling, all cheap),
+    // exec + readiness off-lock, settle under lock. Memory leases are held across
+    // recycle/crash restarts (same budget — no re-admission race) and released on
+    // clean exit / operator stop / crash-cap failure.
+    //
+    // Phase 1 (locked): detect worker deaths (pidfile + rc sidecar), emit
+    // WorkerCrashed/WorkerRecycled alerts, release leases for terminal exits,
+    // and hand back due-restart start jobs (cfg + daemon pid + readiness timeout).
+    pub async fn collect_worker_jobs(
+        &mut self,
+        now_ts: u64,
+    ) -> Vec<(crate::config::WorkerConfig, u32, u64)> {
+        let cfgs = self.cfg.workers.clone();
+        if cfgs.is_empty() {
+            return Vec::new();
+        }
+        let events = self.workers.detect_deaths(
+            now_ts,
+            &cfgs,
+            &|n| crate::supervisor::worker_runtime::worker_pid_alive(n),
+            &|n| crate::supervisor::worker_runtime::read_rc_exit(n),
+        );
+        for ev in &events {
+            let (kind, detail) = match (&ev.exit, &ev.decision) {
+                (crate::workers::WorkerExit::Recycle, _) => (
+                    crate::alert::AlertKind::WorkerRecycled,
+                    format!(
+                        "worker {} exited with its recycle code, fresh restart scheduled",
+                        ev.name
+                    ),
+                ),
+                (_, worker_runtime::DeadDecision::MarkStopped) => {
+                    tracing::info!(worker = %ev.name, "worker exited cleanly");
+                    continue;
+                }
+                (_, worker_runtime::DeadDecision::CapHit) => (
+                    crate::alert::AlertKind::WorkerCrashed,
+                    format!(
+                        "worker {} crash cap hit, marked Failed (manual worker up required)",
+                        ev.name
+                    ),
+                ),
+                (_, worker_runtime::DeadDecision::ScheduleRestart { delay_sec, .. }) => (
+                    crate::alert::AlertKind::WorkerCrashed,
+                    format!(
+                        "worker {} died unexpectedly (exit classified crash), restart in {delay_sec}s",
+                        ev.name
+                    ),
+                ),
+            };
+            let alert = crate::alert::Alert {
+                service: format!("worker:{}", ev.name),
+                kind,
+                detail,
+                ts: now_ts,
+            };
+            if let Err(e) = self.alerter.alert(alert).await {
+                tracing::warn!(worker = %ev.name, err = %e, "worker death alert failed");
+            }
+            // Terminal exits release the slot's memory lease; restart decisions keep it.
+            if matches!(
+                ev.decision,
+                worker_runtime::DeadDecision::MarkStopped | worker_runtime::DeadDecision::CapHit
+            ) {
+                self.release_worker_lease(&ev.name);
+            }
+        }
+        let due = self.workers.collect_due_restarts(now_ts, &cfgs);
+        let timeout = self.cfg.worker_readiness_timeout_sec;
+        due.into_iter()
+            .filter_map(|name| cfgs.iter().find(|w| w.name == name).cloned())
+            .map(|w| (w, std::process::id(), timeout))
+            .collect()
+    }
+
+    fn release_worker_lease(&mut self, name: &str) {
+        let Some(run) = self.workers.runs.get_mut(name) else {
+            return;
+        };
+        let Some(lease_id) = run.lease_id.take() else {
+            return;
+        };
+        let token = run.fencing_token.take().unwrap_or(0);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if let Err(e) = self.lease.release(
+            crate::lease::LeaseReleaseParams {
+                lease_id,
+                fencing_token: token,
+            },
+            now_ms,
+        ) {
+            tracing::warn!(worker = %name, err = %e, "worker lease release failed");
+        }
+    }
+
+    // Phase 2 (off-lock): spawn due-restart workers and poll readiness, concurrently.
+    pub async fn run_worker_jobs(
+        jobs: Vec<(crate::config::WorkerConfig, u32, u64)>,
+    ) -> Vec<(String, bool)> {
+        if jobs.is_empty() {
+            return Vec::new();
+        }
+        tracing::info!(n = jobs.len(), "worker restart jobs dispatched off-lock");
+        let mut set = tokio::task::JoinSet::new();
+        for (w, daemon_pid, timeout) in jobs {
+            set.spawn_blocking(move || {
+                let name = w.name.clone();
+                if let Err(e) = worker_runtime::exec_worker_start(&w, daemon_pid) {
+                    tracing::error!(worker = %name, err = %e, "worker restart spawn failed");
+                    return (name, false);
+                }
+                let ready = worker_runtime::worker_ready_blocking(&w, timeout);
+                (name, ready)
+            });
+        }
+        let mut out = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(pair) => out.push(pair),
+                Err(e) => tracing::error!(err = %e, "worker restart job join fail"),
+            }
+        }
+        out
+    }
+
+    // Phase 3 (locked): settle start results (ready resets the crash streak;
+    // failure takes the crash backoff path, cap marks Failed).
+    pub fn finish_worker_starts(&mut self, results: Vec<(String, bool)>, now_ts: u64) {
+        for (name, ok) in results {
+            self.workers.finish_start(&name, ok, now_ts);
+        }
+    }
+
+    // Read-only snapshot for RPC worker.list / status surfaces.
+    pub fn worker_status(&self) -> Vec<worker_runtime::WorkerStatusEntry> {
+        let out: Vec<worker_runtime::WorkerStatusEntry> = self
+            .cfg
+            .workers
+            .iter()
+            .map(|w| {
+                let run = self.workers.runs.get(&w.name);
+                worker_runtime::WorkerStatusEntry {
+                    name: w.name.clone(),
+                    state: run
+                        .map(|r| worker_runtime::state_label(&r.state))
+                        .unwrap_or("idle")
+                        .to_string(),
+                    pid: run.and_then(|r| r.pid),
+                    restart_count: run.map(|r| r.restart_count).unwrap_or(0),
+                    memory_limit_mb: w.memory_limit_mb,
+                }
+            })
+            .collect();
+        out
+    }
+}
+
+// RPC entry: start the requested worker (or the whole DAG staged) off-lock.
+// Phase 1 (locked): resolve the subset (requested worker + transitive deps),
+// admit memory leases fail-closed, mark all Starting. Phase 2: staged spawn +
+// readiness. Phase 3 (locked): settle states, release leases on failure.
+pub async fn up_workers(
+    core: &SharedCore,
+    name: Option<String>,
+    now_ts: u64,
+) -> Result<Vec<(String, bool)>> {
+    let (subset, allowed, timeout) = {
+        let mut c = core.lock().await;
+        let cfgs = c.cfg.workers.clone();
+        anyhow::ensure!(
+            !cfgs.is_empty(),
+            "no workers configured (add [[workers]] to config.toml)"
+        );
+        let subset = match &name {
+            Some(n) => worker_closure_subset(&cfgs, n)?,
+            None => cfgs.clone(),
+        };
+        // Admission: workers with a memory budget acquire a lease (fail-closed);
+        // budgetless workers pass open. A denial releases everything acquired
+        // for this batch — partial DAG bring-up must not strand budgets.
+        let mut allowed: Vec<String> = Vec::new();
+        let mut acquired: Vec<(String, String, u64)> = Vec::new(); // (worker, lease_id, token)
+        for w in &subset {
+            if c.cfg.lease.enabled && w.memory_limit_mb > 0 {
+                let grant = c.lease.acquire(
+                    crate::lease::LeaseAcquireParams {
+                        holder_id: format!("worker:{}", w.name),
+                        role: crate::lease::LeaseRole::Inference,
+                        requested_mode: crate::lease::LeaseMode::FactoryMode,
+                        memory_budget_mb: w.memory_limit_mb as u64,
+                        ttl_ms: 86_400_000,
+                        priority: 10,
+                    },
+                    now_ts * 1000,
+                );
+                match (grant.status, grant.lease_id, grant.fencing_token) {
+                    (crate::lease::GrantStatus::Granted, Some(lid), Some(tok)) => {
+                        acquired.push((w.name.clone(), lid, tok));
+                        allowed.push(w.name.clone());
+                    }
+                    _ => {
+                        for (wname, lid, tok) in &acquired {
+                            let _ = c.lease.release(
+                                crate::lease::LeaseReleaseParams {
+                                    lease_id: lid.clone(),
+                                    fencing_token: *tok,
+                                },
+                                now_ts * 1000,
+                            );
+                            if let Some(run) = c.workers.runs.get_mut(wname) {
+                                run.lease_id = None;
+                                run.fencing_token = None;
+                            }
+                        }
+                        anyhow::bail!(
+                            "worker {} memory lease denied ({} mb) — fail-closed, DAG not started",
+                            w.name,
+                            w.memory_limit_mb
+                        );
+                    }
+                }
+            } else {
+                allowed.push(w.name.clone());
+            }
+        }
+        for w in &subset {
+            let run = c.workers.runs.entry(w.name.clone()).or_default();
+            run.state = worker_runtime::WState::Starting;
+            run.restart_after = None;
+            if let Some((_, lid, tok)) = acquired.iter().find(|(n, _, _)| n == &w.name) {
+                run.lease_id = Some(lid.clone());
+                run.fencing_token = Some(*tok);
+            }
+        }
+        (subset, allowed, c.cfg.worker_readiness_timeout_sec)
+    };
+    tracing::info!(
+        n = subset.len(),
+        "worker DAG bring-up admitted, spawning off-lock"
+    );
+    let gate = move |w: &crate::config::WorkerConfig| -> Result<()> {
+        anyhow::ensure!(
+            allowed.contains(&w.name),
+            "worker {} not admitted for this bring-up",
+            w.name
+        );
+        Ok(())
+    };
+    match worker_runtime::up_staged(&subset, std::process::id(), timeout, &gate).await {
+        Ok(results) => {
+            let mut c = core.lock().await;
+            for (n, ok) in &results {
+                if *ok {
+                    c.workers.mark_ready(n);
+                } else {
+                    c.workers.finish_start(n, false, now_ts);
+                }
+            }
+            Ok(results)
+        }
+        Err(e) => {
+            // Stage failed: whatever was spawned stays Starting until the tick's
+            // death detection settles it; release nothing yet (processes may run).
+            tracing::error!(err = %e, "worker DAG bring-up failed");
+            Err(e)
+        }
+    }
+}
+
+// Transitive dependency closure of one worker (declaration order preserved,
+// deps first via stage_order over the subset).
+fn worker_closure_subset(
+    cfgs: &[crate::config::WorkerConfig],
+    name: &str,
+) -> Result<Vec<crate::config::WorkerConfig>> {
+    anyhow::ensure!(
+        cfgs.iter().any(|w| w.name == name),
+        "unknown worker: {name}"
+    );
+    let mut wanted: Vec<String> = vec![name.to_string()];
+    let mut i = 0;
+    while i < wanted.len() {
+        let cur = &wanted[i];
+        if let Some(w) = cfgs.iter().find(|w| &w.name == cur) {
+            for d in &w.depends_on {
+                if !wanted.contains(d) {
+                    wanted.push(d.clone());
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(cfgs
+        .iter()
+        .filter(|w| wanted.contains(&w.name))
+        .cloned()
+        .collect())
+}
+
+// RPC entry: stop one worker off-lock (stop exec is a bounded ~5s TERM→KILL).
+// Phase 1 (locked): resolve cfg + lease info. Phase 2: exec stop. Phase 3
+// (locked): mark Stopped + release the memory lease.
+pub async fn down_worker(core: &SharedCore, name: &str) -> Result<()> {
+    let (w, lease_info) = {
+        let c = core.lock().await;
+        anyhow::ensure!(
+            c.cfg.workers.iter().any(|x| x.name == name),
+            "unknown worker: {name}"
+        );
+        let info = c.workers.runs.get(name).and_then(|r| {
+            r.lease_id
+                .clone()
+                .map(|lid| (lid, r.fencing_token.unwrap_or(0)))
+        });
+        (
+            c.cfg
+                .workers
+                .iter()
+                .find(|x| x.name == name)
+                .cloned()
+                .unwrap(),
+            info,
+        )
+    };
+    worker_runtime::exec_worker_stop(&w)?;
+    let mut c = core.lock().await;
+    c.workers.mark_stopped(name);
+    if let Some((lid, tok)) = lease_info {
+        if let Some(run) = c.workers.runs.get_mut(name) {
+            run.lease_id = None;
+            run.fencing_token = None;
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if let Err(e) = c.lease.release(
+            crate::lease::LeaseReleaseParams {
+                lease_id: lid,
+                fencing_token: tok,
+            },
+            now_ms,
+        ) {
+            tracing::warn!(worker = %name, err = %e, "worker lease release failed on stop");
+        }
+    }
+    tracing::info!(worker = %name, "worker stopped by operator");
+    Ok(())
+}
+
+// issue #200: deploy_id drift detection, phase 1 (locked, sync) — resolve expected ids
+// and build fetch targets. HTTP latency happens in run_drift_fetches (outside any lock);
+// phase 2 (finish_drift_checks) re-applies results under the lock. Called from the daemon
+// tick_round in the same lock discipline as pending execs.
+impl SupervisorCore {
     pub fn collect_drift_targets(&mut self) -> Vec<DriftTarget> {
         if !self.cfg.deploy_drift.enabled || self.cfg.deploy_drift.services.is_empty() {
             return Vec::new();
@@ -7504,5 +7868,130 @@ mod tests {
             "up_all itself returns Ok; failure is per-service"
         );
         let _ = release_tx.send(());
+    }
+
+    // ---- issue #238: duplex worker DAG supervision ----
+
+    fn wcfg(name: &str, recycle: Option<i32>) -> crate::config::WorkerConfig {
+        crate::config::WorkerConfig {
+            name: name.to_string(),
+            cmd: "/bin/true".to_string(),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: None,
+            memory_limit_mb: 0,
+            readiness: crate::config::WorkerReadiness::default(),
+            depends_on: Vec::new(),
+            recycle_exit_code: recycle,
+        }
+    }
+
+    // A Starting worker with no pidfile is dead: the rc sidecar is missing too, so the
+    // exit classifies as Crash, a WorkerCrashed alert lands in the event table, and the
+    // restart is scheduled in the future (no start job this tick).
+    #[tokio::test]
+    async fn test_issue238_collect_worker_jobs_emits_alert_and_schedules() {
+        let mut core = SupervisorCore::new_with_fns(
+            vec![],
+            fake_cfg(),
+            |_| ProbeResult::Healthy { latency_ms: 1 },
+            move |_svc, _verb, _env| Ok(()),
+        );
+        core.cfg.workers = vec![wcfg("asr", Some(42))];
+        core.workers.mark_started("asr");
+        let jobs = core.collect_worker_jobs(1000).await;
+        assert!(
+            jobs.is_empty(),
+            "restart is scheduled in the future, no job yet"
+        );
+        let run = core.workers.runs.get("asr").expect("run tracked");
+        assert!(
+            run.restart_after.is_some(),
+            "crash schedules a backoff restart"
+        );
+        let events = core.store.recent_events_all(10).expect("events query");
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == "WorkerCrashed" && e.service == "worker:asr"),
+            "worker crash must be alerted into the event table: {:?}",
+            events
+        );
+    }
+
+    // Once the backoff elapses the due restart becomes a start job; a successful
+    // start settles the worker Ready and resets the crash counter.
+    #[tokio::test]
+    async fn test_issue238_worker_restart_due_then_ready() {
+        let mut core = SupervisorCore::new_with_fns(
+            vec![],
+            fake_cfg(),
+            |_| ProbeResult::Healthy { latency_ms: 1 },
+            move |_svc, _verb, _env| Ok(()),
+        );
+        core.cfg.workers = vec![wcfg("asr", Some(42))];
+        core.workers.mark_started("asr");
+        let _ = core.collect_worker_jobs(1000).await;
+        let jobs = core.collect_worker_jobs(1000 + 10_000).await;
+        assert_eq!(jobs.len(), 1, "due restart must surface as a start job");
+        assert_eq!(jobs[0].0.name, "asr");
+        core.finish_worker_starts(
+            jobs.into_iter().map(|(w, _, _)| (w.name, true)).collect(),
+            1000 + 10_000,
+        );
+        let run = core.workers.runs.get("asr").expect("run tracked");
+        assert_eq!(run.state, worker_runtime::WState::Ready);
+        assert_eq!(run.restart_count, 0);
+    }
+
+    // Operator stop is sticky: a Stopped worker is never death-detected or restarted.
+    #[tokio::test]
+    async fn test_issue238_stopped_worker_not_detected() {
+        let mut core = SupervisorCore::new_with_fns(
+            vec![],
+            fake_cfg(),
+            |_| ProbeResult::Healthy { latency_ms: 1 },
+            move |_svc, _verb, _env| Ok(()),
+        );
+        core.cfg.workers = vec![wcfg("asr", Some(42))];
+        core.workers.mark_started("asr");
+        core.workers.mark_stopped("asr");
+        let jobs = core.collect_worker_jobs(1000).await;
+        assert!(jobs.is_empty());
+        let events = core.store.recent_events_all(10).expect("events query");
+        assert!(
+            !events.iter().any(|e| e.service == "worker:asr"),
+            "stopped worker must stay silent: {:?}",
+            events
+        );
+    }
+
+    // Memory lease admission is fail-closed: a worker whose budget exceeds the
+    // inference quota bails the whole DAG bring-up before any spawn.
+    #[tokio::test]
+    async fn test_issue238_worker_up_lease_denial_fail_closed() {
+        // Lease config must be set before core construction: LeaseManager
+        // snapshots cfg.lease at build time.
+        let mut cfg = fake_cfg();
+        cfg.lease.enabled = true;
+        cfg.lease.factory_inference_mb = 1024;
+        let mut core = SupervisorCore::new_with_fns(
+            vec![],
+            cfg,
+            |_| ProbeResult::Healthy { latency_ms: 1 },
+            move |_svc, _verb, _env| Ok(()),
+        );
+        let mut w = wcfg("vlm", None);
+        w.memory_limit_mb = 8192;
+        core.cfg.workers = vec![w];
+        let shared: SharedCore = Arc::new(tokio::sync::Mutex::new(core));
+        let res = up_workers(&shared, None, 1000).await;
+        assert!(res.is_err(), "over-budget worker must be denied");
+        let c = shared.lock().await;
+        let run = c.workers.runs.get("vlm");
+        assert!(
+            run.is_none() || run.unwrap().state != worker_runtime::WState::Starting,
+            "denied DAG must not leave workers Starting"
+        );
     }
 }

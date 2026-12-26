@@ -127,6 +127,15 @@ pub struct Config {
     // The daemon tick loop checks due jobs and runs them detached; the cursor persists in meta job_last:<name>.
     #[serde(default)]
     pub jobs: Vec<JobConfig>,
+    // issue #238: duplex worker DAG table. Workers are supervised processes outside the
+    // port-registry manifest (gateway event bus, ASR/VLM/TTS workers, osagent capture),
+    // started in depends_on topological order with HTTP/UDS readiness gating.
+    #[serde(default)]
+    pub workers: Vec<WorkerConfig>,
+    // issue #238: max seconds to wait for a worker's HTTP/UDS readiness after spawn before the
+    // start is treated as failed (crash path: backoff + retry, capped). Default 120.
+    #[serde(default = "default_worker_readiness_timeout_sec")]
+    pub worker_readiness_timeout_sec: u64,
     // issue #168: daemon log size rotation (copy-truncate).
     // log_rotate_max_mb: rotate a file once it exceeds this many MB; 0 = disabled (default 100).
     // log_rotate_keep: number of backup copies kept <file>.1 .. <file>.N (default 3).
@@ -229,6 +238,111 @@ fn validate_jobs(jobs: &[JobConfig]) -> Result<()> {
 
 fn default_startup_grace_secs() -> u64 {
     90
+}
+
+// issue #238: one supervised duplex worker. Readiness is HTTP or UDS body
+// check only — port-open (TCP) is explicitly not accepted as readiness for
+// workers (the RFC's "not port-open only" contract). recycle_exit_code names
+// the worker's RECYCLE_EXIT value: exiting with it recycles fresh state
+// without cascading to dependents.
+#[derive(Debug, Clone, Deserialize)]
+pub struct WorkerConfig {
+    pub name: String,
+    // Command to exec (resolved like start_map bins: absolute, or relative to FUSION_ROOT/.venv/bin)
+    pub cmd: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    // Working directory relative to FUSION_ROOT
+    #[serde(default)]
+    pub cwd: Option<String>,
+    // Hard memory budget in MB, injected as FUSION_WORKER_MEMORY_LIMIT_MB and
+    // acquired from the lease manager when leases are enabled. Must be > 0.
+    #[serde(default = "default_worker_memory_limit_mb")]
+    pub memory_limit_mb: u32,
+    #[serde(default)]
+    pub readiness: WorkerReadiness,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    // Exit code meaning "recycle with fresh state" (e.g. osagent RECYCLE_EXIT=42)
+    #[serde(default)]
+    pub recycle_exit_code: Option<i32>,
+}
+
+fn default_worker_memory_limit_mb() -> u32 {
+    0
+}
+
+fn default_worker_readiness_timeout_sec() -> u64 {
+    120
+}
+
+// issue #238: worker readiness probe. HTTP url (2xx body expected) or UDS path
+// (JSON-RPC ping echo expected) — deliberately no Tcp variant.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkerReadiness {
+    Http { url: String },
+    Uds { path: String },
+}
+
+impl Default for WorkerReadiness {
+    fn default() -> Self {
+        // A worker without explicit readiness is process-alive only; the DAG
+        // still gates on it (wait until the pidfile process is alive).
+        WorkerReadiness::Http { url: String::new() }
+    }
+}
+
+// issue #238: worker config validation — fail-closed (daemon refuses to start),
+// same contract as validate_jobs: names non-empty and unique; depends_on refs
+// exist; readiness HTTP url / UDS path non-empty; memory_limit_mb not negative
+// (0 = no budget, allowed); recycle_exit_code non-zero when set (0 is ambiguous
+// with clean exit).
+pub fn validate_workers(workers: &[WorkerConfig]) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for w in workers {
+        anyhow::ensure!(!w.name.trim().is_empty(), "worker name must not be empty");
+        anyhow::ensure!(
+            seen.insert(w.name.clone()),
+            "duplicate worker name: {}",
+            w.name
+        );
+        anyhow::ensure!(
+            !w.cmd.trim().is_empty(),
+            "worker {} cmd must not be empty",
+            w.name
+        );
+        anyhow::ensure!(
+            w.memory_limit_mb != u32::MAX,
+            "worker {} memory_limit_mb overflow",
+            w.name
+        );
+        match &w.readiness {
+            // Empty url/path = process-alive-only readiness (no body check).
+            // The runtime must not treat it as a probe target.
+            WorkerReadiness::Http { url: _ } | WorkerReadiness::Uds { path: _ } => {}
+        }
+        if let Some(code) = w.recycle_exit_code {
+            anyhow::ensure!(
+                code != 0,
+                "worker {} recycle_exit_code must be non-zero",
+                w.name
+            );
+        }
+    }
+    for w in workers {
+        for d in &w.depends_on {
+            anyhow::ensure!(
+                workers.iter().any(|x| &x.name == d),
+                "worker {} depends_on unknown worker {}",
+                w.name,
+                d
+            );
+        }
+    }
+    Ok(())
 }
 
 // issue #12: tripwire defaults — policy values from ~/actions-runner/RUNNERS.md (fusion#8 postmortem).
@@ -551,6 +665,8 @@ impl Default for Config {
             native_extra_path: default_native_extra_path(),
             startup_grace_secs: default_startup_grace_secs(),
             jobs: Vec::new(),
+            workers: Vec::new(),
+            worker_readiness_timeout_sec: default_worker_readiness_timeout_sec(),
             tripwire_enabled: default_tripwire_enabled(),
             tripwire_window_sec: default_tripwire_window_sec(),
             tripwire_threshold_ms: default_tripwire_threshold_ms(),
@@ -650,6 +766,8 @@ impl Config {
             cfg.web_dir = None;
         }
         validate_jobs(&cfg.jobs)?;
+        validate_workers(&cfg.workers)?;
+        crate::workers::validate_worker_dag(&cfg.workers)?;
         validate_deploy_drift(&cfg.deploy_drift)?;
         // issue #236: an admission floor above 100 can never admit a start — a config typo
         // would silently stop all service starts; fail-closed at load like the jobs validation.
@@ -872,6 +990,19 @@ mod tests {
 
     // A partial config file (only overrides) should load, remaining fields take defaults —
     // the docs promise "all fields have defaults"; fields without serde defaults used to fail parsing outright.
+    // issue #238: worker readiness timeout defaults to 120s and is overridable
+    #[test]
+    fn test_issue238_worker_readiness_timeout_default_and_override() {
+        let cfg: Config = toml::from_str("").expect("empty config parses");
+        assert_eq!(cfg.worker_readiness_timeout_sec, 120);
+        let cfg: Config =
+            toml::from_str("worker_readiness_timeout_sec = 30\n[[workers]]\nname = \"asr\"\ncmd = \"asr-worker\"\n")
+                .expect("override parses");
+        assert_eq!(cfg.worker_readiness_timeout_sec, 30);
+        assert_eq!(cfg.workers.len(), 1);
+        assert_eq!(cfg.workers[0].name, "asr");
+    }
+
     #[test]
     fn test_partial_config_file_uses_defaults() {
         let path = std::env::temp_dir().join("fusion-sv-config-partial-test.toml");

@@ -59,6 +59,12 @@ pub enum AlertKind {
     // issue #200: a service's health-endpoint deploy_id differs from the configured expected
     // value (stale build still serving traffic). Edge-latched per service until it matches.
     DeployIdDrift,
+    // issue #238: a managed worker died unexpectedly (nonzero exit outside its recycle code, or
+    // crashed repeatedly past the cap). Escalation (error). Edge-triggered at on_worker_dead.
+    WorkerCrashed,
+    // issue #238: a worker exited with its designated RECYCLE_EXIT code — intentional fresh
+    // restart (e.g. after model swap), does not burn crash budget. Routine (info).
+    WorkerRecycled,
 }
 
 impl AlertKind {
@@ -85,6 +91,8 @@ impl AlertKind {
             AlertKind::MemoryWatermarkRed => "MemoryWatermarkRed",
             AlertKind::LeaseRevoked => "LeaseRevoked",
             AlertKind::DeployIdDrift => "DeployIdDrift",
+            AlertKind::WorkerCrashed => "WorkerCrashed",
+            AlertKind::WorkerRecycled => "WorkerRecycled",
         }
     }
 }
@@ -169,8 +177,12 @@ impl Alerter {
             AlertKind::ServiceConfigFatal
             | AlertKind::FastFailLoop
             | AlertKind::JobFailed
-            | AlertKind::MemoryWatermarkRed => "error",
+            | AlertKind::MemoryWatermarkRed
+            // issue #238: worker crash (incl. restart-cap hit) is a GPU/memory-leak risk signal
+            | AlertKind::WorkerCrashed => "error",
             AlertKind::ServiceBack | AlertKind::ServiceDrained | AlertKind::AutoRestart => "info",
+            // issue #238: recycle restart is the designed self-refresh path, routine
+            AlertKind::WorkerRecycled => "info",
             _ => "warn",
         }
     }
@@ -352,6 +364,19 @@ mod tests {
         assert!(a.should_emit("svc2", &AlertKind::ServiceBack, 1009));
         // released after the window slides past
         assert!(a.should_emit("svc", &AlertKind::ServiceBack, 1000 + RATE_WINDOW_SEC));
+    }
+
+    // issue #238: worker alert kinds — crash is an escalation (error), recycle is routine (info)
+    #[test]
+    fn test_issue238_worker_alert_kinds() {
+        assert_eq!(AlertKind::WorkerCrashed.label(), "WorkerCrashed");
+        assert_eq!(AlertKind::WorkerRecycled.label(), "WorkerRecycled");
+        let a = Alerter::new(300, String::new());
+        assert_eq!(Alerter::severity_of(&AlertKind::WorkerCrashed), "error");
+        assert_eq!(Alerter::severity_of(&AlertKind::WorkerRecycled), "info");
+        // neither deduped — edge-triggered at the source (on_worker_dead runs once per death)
+        assert!(a.should_emit("worker-asr", &AlertKind::WorkerCrashed, 1000));
+        assert!(a.should_emit("worker-asr", &AlertKind::WorkerRecycled, 1000));
     }
 
     #[test]

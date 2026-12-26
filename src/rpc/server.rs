@@ -984,6 +984,68 @@ async fn dispatch_with_checker(
                 Err(e) => make_error(-32000, &e.to_string(), req.id),
             }
         }
+        // issue #238: duplex worker DAG face. worker.list is read-only; worker.up /
+        // worker.down run their exec off-lock (three-phase, same discipline as up_one).
+        Some(Method::WorkerList) => {
+            let c = core.lock().await;
+            let rows: Vec<serde_json::Value> = c
+                .worker_status()
+                .iter()
+                .map(|w| {
+                    json!({
+                        "name": w.name,
+                        "state": w.state,
+                        "pid": w.pid,
+                        "restart_count": w.restart_count,
+                        "memory_limit_mb": w.memory_limit_mb,
+                    })
+                })
+                .collect();
+            make_result(json!(rows), req.id)
+        }
+        Some(Method::WorkerUp) => {
+            let name = req
+                .params
+                .get("service")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            let now_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            match crate::supervisor::up_workers(core, name, now_ts).await {
+                Ok(started) => make_result(
+                    json!({
+                        "ok": true,
+                        "started": started
+                            .iter()
+                            .map(|(n, ready)| json!({"name": n, "ready": ready}))
+                            .collect::<Vec<_>>(),
+                    }),
+                    req.id,
+                ),
+                Err(e) => make_error(-32000, &e.to_string(), req.id),
+            }
+        }
+        Some(Method::WorkerDown) => {
+            let name = req
+                .params
+                .get("service")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if name.is_empty() {
+                return make_error(-32602, "invalid params: service required", req.id);
+            }
+            match crate::supervisor::down_worker(core, &name).await {
+                Ok(()) => {
+                    tracing::info!(worker = %name, "worker down via RPC");
+                    make_result(json!({"ok": true, "worker": name}), req.id)
+                }
+                Err(e) => make_error(-32000, &e.to_string(), req.id),
+            }
+        }
         Some(Method::LeaseRevoke) => {
             if !core.lock().await.cfg.lease.enabled {
                 return make_error(

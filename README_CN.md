@@ -45,8 +45,43 @@ fusion-sv ping            # ping the daemon (alive check, prints pong)
 fusion-sv drain [svc]     # drain traffic from one service or all (zero-downtime prep) — issue #9
 fusion-sv rollout <svc>   # zero-downtime rollout: drain→stop→start→prewarm — issue #9 (以持久化操作任务执行，立即返回任务 id；CLI 轮询到终态，上限约 30 分钟)
 fusion-sv backup          # one-shot backup: Postgres (pg_dumpall→gzip) + Qdrant snapshot → NAS — issue #10
+fusion-sv worker list     # 双工 worker DAG 状态（issue #238）
+fusion-sv worker up [NAME]  # 分阶段拉起单个 worker（含依赖）或整个 DAG
+fusion-sv worker down NAME  # 停止单个 worker，释放其内存租约
 fusion-sv shutdown        # gracefully shut down the daemon over the UDS socket — issue #20
 ```
+
+## 双工 worker DAG（issue #238）
+
+不在 registry 内的辅助进程（网关事件总线、ASR/VLM/TTS 引擎、osagent 采集等）通过 `[[workers]]` 配置表声明，作为**分阶段启动 DAG** 受监督——与 53 服务的 registry fleet 相互独立：
+
+```toml
+[[workers]]
+name = "asr"
+cmd = "asr-worker"                       # 解析规则同 start_map bin（优先 $FUSION_ROOT/.venv/bin）
+args = ["--port", "11521"]
+memory_limit_mb = 8192                   # 0 = 无预算；>0 且 [lease] 启用时走租约准入
+recycle_exit_code = 42                   # 退出码 42 = 以全新状态重启，且不级联影响依赖方
+
+[[workers]]
+name = "vlm"
+cmd = "vlm-worker"
+depends_on = ["asr"]                     # 阶段顺序：依赖先启动，逐阶段进行
+
+[workers.readiness]                      # 可选的 per-worker 就绪探针（不是端口探活）
+kind = "http"
+url = "http://127.0.0.1:11521/healthz"   # 期待 2xx 响应体；留空 = 仅进程存活判定
+```
+
+语义：
+
+- **分阶段拉起。** `worker up` 启动传递依赖闭包（不带参数则启动整个 DAG），一次一个阶段；阶段在 `worker_readiness_timeout_sec`（默认 120）内未达就绪则跳过后续阶段。
+- **租约。** `memory_limit_mb > 0` 的 worker 在准入时申请内存租约；被拒则释放本批次已获取的全部租约，DAG 不启动（fail-closed）。
+- **孤儿防护。** worker 由 guard shell（独立进程组）拉起，其父进程是守护进程 pid（记录在 pidfile）；停止路径对整组执行 TERM→宽限→KILL。守护进程死亡时 guard shell 随之退出并带走 worker。
+- **RECYCLE_EXIT。** guard shell 将 worker 退出码写入旁路文件（`~/.fusion-sv/pids/worker-<name>.rc`），tick 将其分类为 `Clean`/`Recycle`/`Crash`。recycle 退出码触发短延迟后的全新重启且不影响依赖方；crash 发出 `WorkerCrashed` 告警并退避；窗口内 10 次 crash 标记 `failed`（需手动 `worker up <name>`）。
+- **就绪探针是响应体检查。** HTTP（2xx）或 UDS（JSON-RPC ping 回显）——刻意不做端口连通性探活，楔死的监听器不会被误报就绪。
+
+RPC 方法 `worker.list` / `worker.up` / `worker.down`（HTTP 镜像：`POST /api/v1/worker/up` 等）。worker 死亡与 recycle 由监督 registry fleet 的同一个 daemon tick 每轮检测，无独立进程。
 
 **FUSION_ROOT（实际使用中必填）。** 默认启动路径按 `bash $FUSION_ROOT/<repo>/start.sh` 解析。`FUSION_ROOT` 环境变量优先；未设置时守护进程回退到其 cwd——因此 `cd fusion-supervisor && fusion-sv daemon` 会把所有默认启动路径解析到错误的目录，`up` 以 "脚本不存在" 错误 fail-closed。应改从 monorepo 根启动守护进程：
 
