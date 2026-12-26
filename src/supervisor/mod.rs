@@ -1,5 +1,6 @@
 pub mod policy;
 pub mod runner;
+pub mod worker_runtime;
 
 use crate::alert::Alerter;
 use crate::compose::{ComposeBackend, DockerCompose};

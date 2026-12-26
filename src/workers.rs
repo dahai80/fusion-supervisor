@@ -128,14 +128,16 @@ pub fn worker_start_cmd(w: &WorkerConfig, daemon_pid: u32) -> String {
         .iter()
         .map(|a| format!("'{}'", shell_quote(a)))
         .collect();
+    let rc = rc_path(&w.name);
     format!(
-        "{}; set -m; '{}' {} >'{}' 2>&1 & wpid=$!; echo $wpid >'{}'; ( while kill -0 {} 2>/dev/null; do sleep 1; done; kill -TERM -- -$wpid 2>/dev/null || kill -TERM $wpid 2>/dev/null ) & wait $wpid",
+        "{}; set -m; '{}' {} >'{}' 2>&1 & wpid=$!; echo $wpid >'{}'; ( while kill -0 {} 2>/dev/null; do sleep 1; done; kill -TERM -- -$wpid 2>/dev/null || kill -TERM $wpid 2>/dev/null ) & wait $wpid; rc=$?; echo $rc >'{}'; exit $rc",
         pre.join("; "),
         bin,
         args.join(" "),
         log.display(),
         pid.display(),
-        daemon_pid
+        daemon_pid,
+        rc.display()
     )
 }
 
@@ -149,6 +151,16 @@ pub fn worker_stop_cmd(w: &WorkerConfig) -> String {
         pid.display(),
         pid.display()
     )
+}
+
+// Exit-code sidecar next to the pidfile: the guard shell writes the worker's
+// wait status here after `wait $wpid`, so the tick loop can classify
+// Clean/Recycle/Crash without holding a Child handle across ticks.
+pub fn rc_path(name: &str) -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    std::path::PathBuf::from(home)
+        .join(".fusion-sv/pids")
+        .join(format!("worker-{name}.rc"))
 }
 
 fn shell_quote(s: &str) -> String {
@@ -306,6 +318,21 @@ mod tests {
         ];
         let cmd = worker_start_cmd(&w, 7);
         assert!(cmd.contains("'serve' '--voice' 'zh-female'"), "{cmd}");
+    }
+
+    #[test]
+    fn issue238_start_cmd_records_exit_code_file() {
+        let w = worker("asr", &[]);
+        let cmd = worker_start_cmd(&w, 7);
+        assert!(cmd.contains("rc=$?; echo $rc >'"), "{cmd}");
+        assert!(cmd.contains(".rc'"), "sidecar rc file: {cmd}");
+        assert!(cmd.contains("exit $rc"), "{cmd}");
+    }
+
+    #[test]
+    fn issue238_rc_path_lives_next_to_pidfile() {
+        let p = rc_path("asr");
+        assert!(p.to_string_lossy().contains("worker-asr.rc"), "{p:?}");
     }
 
     #[test]
