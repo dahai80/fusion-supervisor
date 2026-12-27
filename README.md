@@ -16,6 +16,9 @@ source_of_truth:
 
 # fusion-supervisor
 
+
+Part of the **Fusion** ecosystem: local-first AI infrastructure for Apple Silicon. Fusion-Supervisor — Local-first service supervisor daemon for the Fusion ecosystem on Apple Silicon. Unified start/stop orchestration, crash auto-recovery (crash-window + exponential backoff), health history (SQLite), and alerting over UDS JSON-RPC. Orchestrates existing start.sh per service; never modifies them. Explore the full stack on the [dahai80 GitHub profile](https://github.com/dahai80).
+<!-- readme-search-keywords -->
 Local-first fusion service supervisor and monitor. Long-lived Rust daemon `fusion-sv` supervises all fusion services registered in `architecture/port-registry.yaml`: start/stop/restart, health probing, crash auto-recovery (crash-window + exponential backoff), health history in SQLite, and alerting.
 
 ## Why
